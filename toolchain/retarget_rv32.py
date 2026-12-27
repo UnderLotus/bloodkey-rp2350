@@ -90,8 +90,13 @@ def extract_shard_items(text: str) -> dict[str, set[str]]:
     items: dict[str, set[str]] = {}
     current_fn: str | None = None
     current_refs: set[str] = set()
+    skip_fn: bool = False
 
     for line in text.splitlines():
+        if skip_fn:
+            if line.strip() == "}":
+                skip_fn = False
+            continue
         if current_fn is not None:
             for rm in SYMBOL_REF_RE.finditer(line):
                 sym = rm.group(1) or rm.group(2)
@@ -105,6 +110,10 @@ def extract_shard_items(text: str) -> dict[str, set[str]]:
 
         m = DEFINE_NAME_RE.match(line)
         if m:
+            if line.startswith("define available_externally "):
+                if not line.rstrip().endswith("}"):
+                    skip_fn = True
+                continue
             current_fn = m.group(1) or m.group(2)
             current_refs = set()
             for rm in SYMBOL_REF_RE.finditer(line):

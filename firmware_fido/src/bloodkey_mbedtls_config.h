@@ -12,21 +12,23 @@
 #define MBEDTLS_ENTROPY_HARDWARE_ALT
 #define MBEDTLS_ENTROPY_C
 
-/* Symmetric cipher required by CTR_DRBG */
+/* Symmetric cipher required by CTR_DRBG and CTAP2 ClientPIN Protocol 1 */
 #define MBEDTLS_AES_C
 #define MBEDTLS_AES_ROM_TABLES
+#define MBEDTLS_CIPHER_MODE_CBC
 #define MBEDTLS_CTR_DRBG_C
 
 /* Hashing */
 #define MBEDTLS_SHA256_C
 #define MBEDTLS_MD_C
 
-/* Elliptic curve / ECDSA P-256 */
+/* Elliptic curve / ECDSA + ECDH P-256 */
 #define MBEDTLS_BIGNUM_C
 #define MBEDTLS_ECP_C
 #define MBEDTLS_ECP_DP_SECP256R1_ENABLED
 #define MBEDTLS_ECP_NIST_OPTIM
 #define MBEDTLS_ECDSA_C
+#define MBEDTLS_ECDH_C
 
 /* ASN.1 DER signature encoding/decoding */
 #define MBEDTLS_ASN1_PARSE_C

@@ -12,6 +12,8 @@ pub const PUB_KEY_LEN: u64 = 64
 pub const AAGUID_LEN: u64 = 16
 pub const MAX_RP_ID_LEN: u64 = 128
 pub const MAX_USER_ID_LEN: u64 = 64
+pub const MAX_USER_NAME_LEN: u64 = 64
+pub const MAX_USER_DISP_LEN: u64 = 64
 pub const MAX_DER_SIG_LEN: u64 = 72
 pub const ASSERTION_AUTH_DATA_LEN: u64 = 37
 pub const ATTESTED_AUTH_DATA_LEN: u64 = 164
@@ -20,7 +22,9 @@ pub const ATTESTED_AUTH_DATA_LEN: u64 = 164
 pub const CMD_MAKE_CREDENTIAL: u8 = 0x01
 pub const CMD_GET_ASSERTION: u8 = 0x02
 pub const CMD_GET_INFO: u8 = 0x04
+pub const CMD_CLIENT_PIN: u8 = 0x06
 pub const CMD_RESET: u8 = 0x07
+pub const CMD_GET_NEXT_ASSERTION: u8 = 0x08
 
 // CTAP2 status codes
 pub const CTAP2_OK: u8 = 0x00
@@ -38,9 +42,17 @@ pub const CTAP2_ERR_UNSUPPORTED_OPTION: u8 = 0x2B
 pub const CTAP2_ERR_KEEPALIVE_CANCEL: u8 = 0x2D
 pub const CTAP2_ERR_NO_CREDENTIALS: u8 = 0x2E
 pub const CTAP2_ERR_USER_ACTION_TIMEOUT: u8 = 0x2F
+pub const CTAP2_ERR_NOT_ALLOWED: u8 = 0x30
+pub const CTAP2_ERR_PIN_INVALID: u8 = 0x31
+pub const CTAP2_ERR_PIN_BLOCKED: u8 = 0x32
+pub const CTAP2_ERR_PIN_AUTH_INVALID: u8 = 0x33
+pub const CTAP2_ERR_PIN_AUTH_BLOCKED: u8 = 0x34
+pub const CTAP2_ERR_PIN_NOT_SET: u8 = 0x35
+pub const CTAP2_ERR_PIN_REQUIRED: u8 = 0x36
+pub const CTAP2_ERR_PIN_POLICY_VIOLATION: u8 = 0x37
 pub const CTAP2_ERR_OTHER: u8 = 0x7F
 
-// Non-blocking step codes (docs/architecture.md §2.2)
+// Non-blocking step codes
 pub const STEP_PENDING_PROCESSING: u8 = 0xFD
 pub const STEP_PENDING_UP: u8 = 0xFE
 
@@ -53,29 +65,67 @@ pub const UP_ERROR: u8 = 4
 
 // AuthData flags
 pub const FLAG_UP: u8 = 0x01
+pub const FLAG_UV: u8 = 0x04
 pub const FLAG_AT: u8 = 0x40
+
+// Credential flags
+pub const CRED_FLAG_RK: u8 = 0x01
+
+// UV verification modes latched in TxContext
+pub const UV_MODE_NONE: u8 = 0
+pub const UV_MODE_VERIFIED: u8 = 1
+pub const UV_MODE_EMPTY_PROBE: u8 = 2
 
 // COSE constants
 pub const COSE_KTY_EC2: u64 = 2
 pub const COSE_ALG_ES256: i64 = -7
+pub const COSE_ALG_ECDH_ES_HKDF_256: i64 = -25
 pub const COSE_CRV_P256: u64 = 1
+
+// ClientPIN Protocol 1 constants
+pub const PIN_PROTOCOL_V1: u64 = 1
+pub const PIN_SUB_GET_RETRIES: u64 = 1
+pub const PIN_SUB_GET_KEY_AGREEMENT: u64 = 2
+pub const PIN_SUB_SET_PIN: u64 = 3
+pub const PIN_SUB_CHANGE_PIN: u64 = 4
+pub const PIN_SUB_GET_PIN_TOKEN: u64 = 5
+pub const PIN_MAX_RETRIES: u8 = 8
+pub const PIN_MAX_CONSEC_FAILS: u8 = 3
+pub const PIN_MIN_LEN: u64 = 4
+pub const PIN_MAX_LEN: u64 = 63
+pub const PIN_AUTH_LEN: u64 = 16
+pub const PIN_HASH_ENC_LEN: u64 = 16
+pub const PIN_TOKEN_LEN: u64 = 32
+pub const PIN_NEW_MIN_ENC_LEN: u64 = 64
+pub const PIN_NEW_MAX_ENC_LEN: u64 = 128
+
+// GetNextAssertion cursor lifetime (30 seconds per CTAP 2.0 §6.3)
+pub const ASSERT_CURSOR_TIMEOUT_MS: u32 = 30000
 
 // Transaction phases
 pub const PHASE_IDLE: u8 = 0
 pub const PHASE_PENDING_PROCESSING: u8 = 1
 pub const PHASE_PENDING_UP: u8 = 2
 
-// State wire format ("BKY1", explicit little-endian, docs/architecture.md §3.1)
-pub const STATE_VERSION: u16 = 1
-pub const STATE_HEADER_LEN: u64 = 16
-pub const CRED_RECORD_LEN: u64 = 96
-pub const STATE_BODY_LEN: u64 = 768
-pub const STATE_CRC_OFFSET: u64 = 784
-pub const STATE_BYTES: u64 = 788
+// Legacy BKY1 wire format (read-only migration on load)
+const BKY1_VERSION: u16 = 1
+const BKY1_HEADER_LEN: u64 = 16
+const BKY1_CRED_LEN: u64 = 96
+const BKY1_CRC_OFFSET: u64 = 784
+const BKY1_BYTES: u64 = 788
 
-// Transaction wire format (for stateless C boundary via CtapTxStore)
-pub const TX_HEADER_LEN: u64 = 11
-pub const TX_WIRE_BYTES: u64 = 1035
+// State wire format ("BKY2", explicit little-endian, 2392 B <= 3820 B Flash payload)
+pub const STATE_VERSION: u16 = 2
+pub const STATE_HEADER_LEN: u64 = 52
+pub const CRED_RECORD_LEN: u64 = 292
+pub const STATE_CRC_OFFSET: u64 = 2388
+pub const STATE_BYTES: u64 = 2392
+
+// Transaction + PinSession + AssertCursor wire format (1248 B <= 1536 B C SRAM buffer)
+pub const TX_HEADER_LEN: u64 = 12
+pub const TX_PIN_OFFSET: u64 = 1036
+pub const TX_CURSOR_OFFSET: u64 = 1168
+pub const TX_WIRE_BYTES: u64 = 1248
 
 // Fixed 16-byte AAGUID: "BLOODKEYRP2350\0\x01"
 const AAGUID: [u8; 16] = [
@@ -83,12 +133,20 @@ const AAGUID: [u8; 16] = [
     0x52, 0x50, 0x32, 0x33, 0x35, 0x30, 0x00, 0x01,
 ]
 
-const STATE_MAGIC: [u8; 4] = ['B', 'K', 'Y', '1']
+pub const STATE_MAGIC_V1: [u8; 4] = ['B', 'K', 'Y', '1']
+const STATE_MAGIC_V2: [u8; 4] = ['B', 'K', 'Y', '2']
 
 /// Sealed linear authorization token proving a fresh user-presence rising edge
 /// occurred for the active transaction ID. Cannot be copied, dropped unused,
 /// constructed, or destructured outside this module.
 pub linear struct UserPresenceToken {
+    priv tx_id: u32
+}
+
+/// Sealed linear authorization token proving a verified active ClientPIN token
+/// authorized this transaction ID. Cannot be copied, dropped unused,
+/// constructed, or destructured outside this module.
+pub linear struct UserVerificationToken {
     priv tx_id: u32
 }
 
@@ -105,31 +163,52 @@ priv fn consume_up_token(move tok: UserPresenceToken, expected_tx_id: u32) -> bo
     tx_id != 0 && tx_id == expected_tx_id
 }
 
+priv fn mint_uv_token(tx_id: u32, expected_tx_id: u32, uv_mode: u8) -> Option<UserVerificationToken> {
+    if uv_mode == UV_MODE_VERIFIED && tx_id != 0 && tx_id == expected_tx_id {
+        .Some(UserVerificationToken { tx_id })
+    } else {
+        .None
+    }
+}
+
+priv fn consume_uv_token(move tok: UserVerificationToken, expected_tx_id: u32) -> bool {
+    let UserVerificationToken { tx_id } = tok
+    tx_id != 0 && tx_id == expected_tx_id
+}
+
 /// Pure mockable HAL service for CTAP2 core logic.
 pub service CtapHal {
     fn random_bytes(mut out: [u8]) -> bool
     fn sha256(data: [u8], mut out32: [u8]) -> bool
     fn ecdsa_p256_keygen(mut priv32: [u8], mut pub_x32: [u8], mut pub_y32: [u8]) -> bool
     fn ecdsa_p256_sign(priv32: [u8], digest32: [u8], mut der_out: [u8]) -> u64
+    fn ecdh_p256(priv32: [u8], peer_pub64: [u8], mut shared32: [u8]) -> bool
+    fn aes256_cbc_crypt(key32: [u8], encrypt: bool, input: [u8], mut output: [u8]) -> bool
+    fn hmac_sha256(key: [u8], data: [u8], mut out32: [u8]) -> bool
     fn load_state(mut out: [u8]) -> Option<u64>
     fn save_state(data: [u8]) -> bool
     fn reset_state(data: [u8]) -> bool
     fn poll_presence(tx_id: u32) -> u8
+    fn uptime_ms() -> u32
 }
 
-/// C-ABI extern HAL bound by firmware (docs/architecture.md §2.2).
+/// C-ABI extern HAL bound by firmware.
 extern service CtapHalExtern {
     fn random_bytes(@ptr mut out: [u8], len: u32) -> u8 = "hal_random_bytes"
     fn sha256(@ptr data: [u8], data_len: u32, @ptr mut out32: [u8]) -> u8 = "hal_sha256"
     fn ecdsa_p256_keygen(@ptr mut priv32: [u8], @ptr mut pub64: [u8]) -> u8 = "hal_ecdsa_p256_keygen"
     fn ecdsa_p256_sign(@ptr priv32: [u8], @ptr digest32: [u8], @ptr mut der_out: [u8], der_cap: u32, @ptr mut der_len_out: [u8]) -> u8 = "hal_ecdsa_p256_sign"
+    fn ecdh_p256(@ptr priv32: [u8], @ptr peer_pub64: [u8], @ptr mut shared32: [u8]) -> u8 = "hal_ecdh_p256"
+    fn aes256_cbc_crypt(@ptr key32: [u8], encrypt: u8, @ptr input: [u8], in_len: u32, @ptr mut output: [u8]) -> u8 = "hal_aes256_cbc_crypt"
+    fn hmac_sha256(@ptr key: [u8], key_len: u32, @ptr data: [u8], data_len: u32, @ptr mut out32: [u8]) -> u8 = "hal_hmac_sha256"
     fn load_state(@ptr mut out: [u8], cap: u32, @ptr mut out_len: [u8]) -> u8 = "hal_load_state"
     fn save_state(@ptr data: [u8], len: u32) -> u8 = "hal_save_state"
     fn reset_state(@ptr data: [u8], len: u32) -> u8 = "hal_reset_state"
     fn poll_presence(tx_id: u32) -> u8 = "hal_poll_presence"
+    fn uptime_ms() -> u32 = "hal_uptime_ms"
 }
 
-/// C-owned static transaction buffer backing the stateless C ABI entrypoints.
+/// C-owned static transaction/session buffer backing the stateless C ABI entrypoints.
 extern service CtapTxStore {
     fn load_tx(@ptr mut out: [u8], cap: u32) -> u8 = "hal_load_tx"
     fn save_tx(@ptr data: [u8], len: u32) -> u8 = "hal_save_tx"
@@ -169,6 +248,23 @@ pub layer CtapHal.Extern: CtapHal needs { CtapHalExtern } {
         let der_len: u64 = read_le32(len_le, 0).to_u64()
         if der_len > der_out.len() { 0 } else { der_len }
     }
+    fn ecdh_p256(priv32: [u8], peer_pub64: [u8], mut shared32: [u8]) -> bool {
+        if priv32.len() < PRIV_KEY_LEN || peer_pub64.len() < PUB_KEY_LEN || shared32.len() < HASH_LEN {
+            return false
+        }
+        CtapHalExtern.ecdh_p256(priv32, peer_pub64, mut shared32) == 0
+    }
+    fn aes256_cbc_crypt(key32: [u8], encrypt: bool, input: [u8], mut output: [u8]) -> bool {
+        if key32.len() < 32 || input.len() == 0 || (input.len() % 16) != 0 || output.len() < input.len() {
+            return false
+        }
+        let mode: u8 = if encrypt { 1 } else { 0 }
+        CtapHalExtern.aes256_cbc_crypt(key32, mode, input, input.len().to_u32(), mut output) == 0
+    }
+    fn hmac_sha256(key: [u8], data: [u8], mut out32: [u8]) -> bool {
+        if out32.len() < HASH_LEN { return false }
+        CtapHalExtern.hmac_sha256(key, key.len().to_u32(), data, data.len().to_u32(), mut out32) == 0
+    }
     fn load_state(mut out: [u8]) -> Option<u64> {
         let len_le: [u8; 4] = [0; 4]
         let rc: u8 = CtapHalExtern.load_state(mut out, out.len().to_u32(), mut len_le)
@@ -185,16 +281,40 @@ pub layer CtapHal.Extern: CtapHal needs { CtapHalExtern } {
     fn poll_presence(tx_id: u32) -> u8 {
         CtapHalExtern.poll_presence(tx_id)
     }
+    fn uptime_ms() -> u32 {
+        CtapHalExtern.uptime_ms()
+    }
 }
 
-/// Active transaction context owned by caller (pure, zero globals/TLS).
+/// Active transaction, volatile ClientPIN session, and GetNextAssertion cursor
+/// owned by caller (pure, zero globals/TLS).
 pub struct TxContext {
     pub phase: u8
     pub cmd: u8
     pub tx_id: u32
     pub up_required: u8
+    pub uv_mode: u8
     pub req_len: u32
     pub req: [u8; 1024]
+
+    // Volatile ClientPIN session (persists across transactions until reboot / Reset)
+    pub ka_init: u8
+    pub token_init: u8
+    pub consec_pin_fails: u8
+    pub consec_auth_fails: u8
+    pub ka_priv: [u8; 32]
+    pub ka_pub: [u8; 64]
+    pub pin_token: [u8; 32]
+
+    // Volatile GetNextAssertion cursor (cleared on non-0x08 cmd, cancel, timeout, USB reset)
+    pub cursor_active: u8
+    pub cursor_flags: u8
+    pub cursor_total: u8
+    pub cursor_next: u8
+    pub cursor_start_ms: u32
+    pub cursor_rp_hash: [u8; 32]
+    pub cursor_cdh: [u8; 32]
+    pub cursor_slots: [u8; 8]
 }
 
 pub fn TxContext.new() -> TxContext {
@@ -203,19 +323,75 @@ pub fn TxContext.new() -> TxContext {
         cmd: 0,
         tx_id: 0,
         up_required: 0,
+        uv_mode: UV_MODE_NONE,
         req_len: 0,
         req: [0; 1024],
+        ka_init: 0,
+        token_init: 0,
+        consec_pin_fails: 0,
+        consec_auth_fails: 0,
+        ka_priv: [0; 32],
+        ka_pub: [0; 64],
+        pin_token: [0; 32],
+        cursor_active: 0,
+        cursor_flags: 0,
+        cursor_total: 0,
+        cursor_next: 0,
+        cursor_start_ms: 0,
+        cursor_rp_hash: [0; 32],
+        cursor_cdh: [0; 32],
+        cursor_slots: [0; 8],
     }
 }
 
-priv fn clear_tx(mut tx: TxContext) {
+priv fn clear_tx_active(mut tx: TxContext) {
     tx.phase = PHASE_IDLE
     tx.cmd = 0
     tx.up_required = 0
+    tx.uv_mode = UV_MODE_NONE
     tx.req_len = 0
     for i in 0..MAX_MSG_SIZE {
         tx.req[i] = 0
     }
+}
+
+priv fn clear_cursor(mut tx: TxContext) {
+    tx.cursor_active = 0
+    tx.cursor_flags = 0
+    tx.cursor_total = 0
+    tx.cursor_next = 0
+    tx.cursor_start_ms = 0
+    for i in 0..32 {
+        tx.cursor_rp_hash[i] = 0
+        tx.cursor_cdh[i] = 0
+    }
+    for i in 0..8 {
+        tx.cursor_slots[i] = 0
+    }
+}
+
+priv fn invalidate_ka(mut tx: TxContext) {
+    tx.ka_init = 0
+    for i in 0..32 {
+        tx.ka_priv[i] = 0
+    }
+    for i in 0..64 {
+        tx.ka_pub[i] = 0
+    }
+}
+
+priv fn invalidate_pin_token(mut tx: TxContext) {
+    tx.token_init = 0
+    for i in 0..32 {
+        tx.pin_token[i] = 0
+    }
+}
+
+priv fn clear_pin_session_all(mut tx: TxContext) {
+    invalidate_ka(mut tx)
+    invalidate_pin_token(mut tx)
+    tx.consec_pin_fails = 0
+    tx.consec_auth_fails = 0
 }
 
 @overflow(wrap)
@@ -224,13 +400,18 @@ priv fn next_tx_id(cur: u32) -> u32 {
     if n == 0 { 1 } else { n }
 }
 
+@overflow(wrap)
+priv fn elapsed_ms(now_ms: u32, start_ms: u32) -> u32 {
+    now_ms - start_ms
+}
+
 priv fn zero_bytes(mut buf: [u8]) {
     for i in 0..buf.len() {
         buf[i] = 0
     }
 }
 
-priv fn copy_range(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, len: u64) {
+pub fn copy_range(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, len: u64) {
     for i in 0..len {
         dst[dst_off + i] = src[src_off + i]
     }
@@ -243,23 +424,32 @@ priv fn bytes_eq_range(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bo
     true
 }
 
-priv fn read_le16(buf: [u8], off: u64) -> u16 {
+/// Constant-time equality over fixed-length secret slices (PIN hashes, HMAC tags).
+priv fn ct_eq_range(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
+    let diff: u8 = 0
+    for i in 0..len {
+        diff |= a[a_off + i] ^ b[b_off + i]
+    }
+    diff == 0
+}
+
+pub fn read_le16(buf: [u8], off: u64) -> u16 {
     buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
 }
 
-priv fn write_le16(mut buf: [u8], off: u64, v: u16) {
+pub fn write_le16(mut buf: [u8], off: u64, v: u16) {
     buf[off] = (v & 0xFF).to_u8()
     buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
 }
 
-priv fn read_le32(buf: [u8], off: u64) -> u32 {
+pub fn read_le32(buf: [u8], off: u64) -> u32 {
     buf[off].to_u32()
         | (buf[off + 1].to_u32() << 8)
         | (buf[off + 2].to_u32() << 16)
         | (buf[off + 3].to_u32() << 24)
 }
 
-priv fn write_le32(mut buf: [u8], off: u64, v: u32) {
+pub fn write_le32(mut buf: [u8], off: u64, v: u32) {
     buf[off] = (v & 0xFF).to_u8()
     buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
     buf[off + 2] = ((v >> 16) & 0xFF).to_u8()
@@ -297,11 +487,13 @@ pub fn crc32_ieee(data: [u8]) -> u32 {
 
 priv fn init_empty_state(mut state: [u8], generation: u32) {
     zero_bytes(mut state)
-    copy_range(mut state, 0, STATE_MAGIC, 0, 4)
+    copy_range(mut state, 0, STATE_MAGIC_V2, 0, 4)
     write_le16(mut state, 4, STATE_VERSION)
     write_le32(mut state, 6, generation)
     write_le32(mut state, 10, 0)
     write_le16(mut state, 14, 0)
+    state[16] = 0
+    state[17] = PIN_MAX_RETRIES
     finalize_state_crc(mut state)
 }
 
@@ -310,17 +502,37 @@ priv fn finalize_state_crc(mut state: [u8]) {
     write_le32(mut state, STATE_CRC_OFFSET, crc)
 }
 
+priv fn validate_bky1_buf(buf: [u8]) -> bool {
+    if buf.len() != BKY1_BYTES { return false }
+    if !bytes_eq_range(buf, 0, STATE_MAGIC_V1, 0, 4) { return false }
+    if read_le16(buf, 4) != BKY1_VERSION { return false }
+    let cred_count: u64 = read_le16(buf, 14).to_u64()
+    if cred_count > MAX_CREDS { return false }
+    let stored_crc: u32 = read_le32(buf, BKY1_CRC_OFFSET)
+    let computed_crc: u32 = crc32_ieee(buf[0..BKY1_CRC_OFFSET])
+    stored_crc == computed_crc
+}
+
 priv fn validate_state_buf(state: [u8]) -> bool {
     if state.len() != STATE_BYTES { return false }
-    if !bytes_eq_range(state, 0, STATE_MAGIC, 0, 4) { return false }
+    if !bytes_eq_range(state, 0, STATE_MAGIC_V2, 0, 4) { return false }
     if read_le16(state, 4) != STATE_VERSION { return false }
     let cred_count: u64 = read_le16(state, 14).to_u64()
     if cred_count > MAX_CREDS { return false }
+    if state[16] > 1 { return false }
+    if state[17] > PIN_MAX_RETRIES { return false }
+    for i in 0..cred_count {
+        let off: u64 = cred_offset(i)
+        if state[off + 97].to_u64() > MAX_USER_ID_LEN { return false }
+        if state[off + 98].to_u64() > MAX_USER_NAME_LEN { return false }
+        if state[off + 99].to_u64() > MAX_USER_DISP_LEN { return false }
+    }
     let stored_crc: u32 = read_le32(state, STATE_CRC_OFFSET)
     let computed_crc: u32 = crc32_ieee(state[0..STATE_CRC_OFFSET])
     stored_crc == computed_crc
 }
 
+/// Loads persisted BKY2 state (or transparently upgrades a valid legacy BKY1 state in RAM).
 priv fn load_verified_state(mut state: [u8]) -> bool needs { CtapHal } {
     zero_bytes(mut state)
     let loaded = CtapHal.load_state(mut state)
@@ -329,8 +541,31 @@ priv fn load_verified_state(mut state: [u8]) -> bool needs { CtapHal } {
         init_empty_state(mut state, 0)
         return true
     }
-    if n != STATE_BYTES { return false }
-    validate_state_buf(state)
+    if n == STATE_BYTES {
+        return validate_state_buf(state)
+    }
+    if n == BKY1_BYTES {
+        if !validate_bky1_buf(state[0..BKY1_BYTES]) { return false }
+        // In-place reverse-copy migration from BKY1 (96 B records) to BKY2 (292 B records)
+        let gen: u32 = read_le32(state, 6)
+        let sc: u32 = read_le32(state, 10)
+        let count: u64 = read_le16(state, 14).to_u64()
+        let v1_copy: [u8; 788] = [0; 788]
+        copy_range(mut v1_copy, 0, state, 0, BKY1_BYTES)
+        init_empty_state(mut state, gen)
+        write_le32(mut state, 10, sc)
+        write_le16(mut state, 14, count.to_u16())
+        for i in 0..count {
+            let src_off: u64 = BKY1_HEADER_LEN + i * BKY1_CRED_LEN
+            let dst_off: u64 = cred_offset(i)
+            copy_range(mut state, dst_off, v1_copy, src_off, BKY1_CRED_LEN)
+            state[dst_off + 96] = 0
+        }
+        zero_bytes(mut v1_copy)
+        finalize_state_crc(mut state)
+        return true
+    }
+    false
 }
 
 priv fn cred_offset(idx: u64) -> u64 {
@@ -350,38 +585,128 @@ priv fn find_cred(state: [u8], rp_id_hash: [u8], cred_id: [u8]) -> Option<u64> {
     .None
 }
 
+priv fn find_rk_by_rp_user(state: [u8], rp_id_hash: [u8], user_id: [u8]) -> Option<u64> {
+    let count: u64 = read_le16(state, 14).to_u64()
+    for i in 0..count {
+        let off: u64 = cred_offset(i)
+        let is_rk: bool = (state[off + 96] & CRED_FLAG_RK) != 0
+        let uid_len: u64 = state[off + 97].to_u64()
+        if is_rk
+            && uid_len == user_id.len()
+            && bytes_eq_range(state, off + CRED_ID_LEN, rp_id_hash, 0, HASH_LEN)
+            && bytes_eq_range(state, off + 100, user_id, 0, uid_len)
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Removes slot `idx` and shifts subsequent credentials left so newest credentials
+/// always occupy the highest indices.
+priv fn remove_cred_slot(mut state: [u8], idx: u64) {
+    let count: u64 = read_le16(state, 14).to_u64()
+    if idx >= count { return }
+    let i: u64 = idx
+    while i + 1 < count {
+        let dst_off: u64 = cred_offset(i)
+        let src_off: u64 = cred_offset(i + 1)
+        for b in 0..CRED_RECORD_LEN {
+            state[dst_off + b] = state[src_off + b]
+        }
+        i += 1
+    }
+    let last_off: u64 = cred_offset(count - 1)
+    for b in 0..CRED_RECORD_LEN {
+        state[last_off + b] = 0
+    }
+    write_le16(mut state, 14, (count - 1).to_u16())
+}
+
 // TxContext explicit LE wire encoding for stateless C ABI wrapper
 priv fn serialize_tx(tx: TxContext, mut out: [u8]) {
     out[0] = tx.phase
     out[1] = tx.cmd
     write_le32(mut out, 2, tx.tx_id)
     out[6] = tx.up_required
-    write_le32(mut out, 7, tx.req_len)
+    out[7] = tx.uv_mode
+    write_le32(mut out, 8, tx.req_len)
     copy_range(mut out, TX_HEADER_LEN, tx.req, 0, MAX_MSG_SIZE)
+
+    // PinSession [1036..1168)
+    out[TX_PIN_OFFSET] = tx.ka_init
+    out[TX_PIN_OFFSET + 1] = tx.token_init
+    out[TX_PIN_OFFSET + 2] = tx.consec_pin_fails
+    out[TX_PIN_OFFSET + 3] = tx.consec_auth_fails
+    copy_range(mut out, TX_PIN_OFFSET + 4, tx.ka_priv, 0, 32)
+    copy_range(mut out, TX_PIN_OFFSET + 36, tx.ka_pub, 0, 64)
+    copy_range(mut out, TX_PIN_OFFSET + 100, tx.pin_token, 0, 32)
+
+    // AssertCursor [1168..1248)
+    out[TX_CURSOR_OFFSET] = tx.cursor_active
+    out[TX_CURSOR_OFFSET + 1] = tx.cursor_flags
+    out[TX_CURSOR_OFFSET + 2] = tx.cursor_total
+    out[TX_CURSOR_OFFSET + 3] = tx.cursor_next
+    write_le32(mut out, TX_CURSOR_OFFSET + 4, tx.cursor_start_ms)
+    copy_range(mut out, TX_CURSOR_OFFSET + 8, tx.cursor_rp_hash, 0, 32)
+    copy_range(mut out, TX_CURSOR_OFFSET + 40, tx.cursor_cdh, 0, 32)
+    copy_range(mut out, TX_CURSOR_OFFSET + 72, tx.cursor_slots, 0, 8)
 }
 
 priv fn deserialize_tx(buf: [u8], mut tx: TxContext) -> bool {
     if buf.len() != TX_WIRE_BYTES { return false }
-    let req_len: u32 = read_le32(buf, 7)
+    let req_len: u32 = read_le32(buf, 8)
     if req_len.to_u64() > MAX_MSG_SIZE { return false }
     tx.phase = buf[0]
     tx.cmd = buf[1]
     tx.tx_id = read_le32(buf, 2)
     tx.up_required = buf[6]
+    tx.uv_mode = buf[7]
     tx.req_len = req_len
     copy_range(mut tx.req, 0, buf, TX_HEADER_LEN, MAX_MSG_SIZE)
+
+    tx.ka_init = buf[TX_PIN_OFFSET]
+    tx.token_init = buf[TX_PIN_OFFSET + 1]
+    tx.consec_pin_fails = buf[TX_PIN_OFFSET + 2]
+    tx.consec_auth_fails = buf[TX_PIN_OFFSET + 3]
+    copy_range(mut tx.ka_priv, 0, buf, TX_PIN_OFFSET + 4, 32)
+    copy_range(mut tx.ka_pub, 0, buf, TX_PIN_OFFSET + 36, 64)
+    copy_range(mut tx.pin_token, 0, buf, TX_PIN_OFFSET + 100, 32)
+
+    tx.cursor_active = buf[TX_CURSOR_OFFSET]
+    tx.cursor_flags = buf[TX_CURSOR_OFFSET + 1]
+    tx.cursor_total = buf[TX_CURSOR_OFFSET + 2]
+    tx.cursor_next = buf[TX_CURSOR_OFFSET + 3]
+    tx.cursor_start_ms = read_le32(buf, TX_CURSOR_OFFSET + 4)
+    copy_range(mut tx.cursor_rp_hash, 0, buf, TX_CURSOR_OFFSET + 8, 32)
+    copy_range(mut tx.cursor_cdh, 0, buf, TX_CURSOR_OFFSET + 40, 32)
+    copy_range(mut tx.cursor_slots, 0, buf, TX_CURSOR_OFFSET + 72, 8)
     true
 }
 
 // Parsed parameter views (offsets into `payload`)
+@derive(Copy, Eq, Show)
+struct UserEntityView {
+    id: Span
+    name: Span
+    has_name: bool
+    display_name: Span
+    has_display_name: bool
+}
+
 @derive(Eq, Show)
 struct MakeCredParams {
     client_data_hash: Span
     rp_id: Span
-    user_id: Span
+    user: UserEntityView
     exclude_list_start: u64
     exclude_list_len: u64
     has_exclude_list: bool
+    rk: bool
+    has_pin_auth: bool
+    pin_auth: Span
+    has_pin_proto: bool
+    pin_proto: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -392,6 +717,25 @@ struct GetAssertParams {
     allow_list_len: u64
     has_allow_list: bool
     up: bool
+    has_pin_auth: bool
+    pin_auth: Span
+    has_pin_proto: bool
+    pin_proto: u64
+}
+
+@derive(Copy, Eq, Show)
+struct ClientPinParams {
+    pin_proto: u64
+    sub_cmd: u64
+    has_peer_ka: bool
+    peer_x: Span
+    peer_y: Span
+    has_pin_auth: bool
+    pin_auth: Span
+    has_new_pin_enc: bool
+    new_pin_enc: Span
+    has_pin_hash_enc: bool
+    pin_hash_enc: Span
 }
 
 priv fn map_cbor_err(e: CborError) -> u8 {
@@ -421,25 +765,42 @@ priv fn parse_rp_map(mut d: Decoder, payload: [u8]) -> Option<Span> fails { Cbor
     if has_id { .Some(rp_id) } else { .None }
 }
 
-priv fn parse_user_map(mut d: Decoder, payload: [u8]) -> Option<Span> fails { CborError } {
+priv fn parse_user_map(mut d: Decoder, payload: [u8]) -> Option<UserEntityView> fails { CborError } {
     let count: u64 = read_map_len(mut d, payload)?
     let has_id: bool = false
     let user_id: Span = Span { offset: 0, len: 0 }
+    let has_name: bool = false
+    let user_name: Span = Span { offset: 0, len: 0 }
+    let has_disp: bool = false
+    let user_disp: Span = Span { offset: 0, len: 0 }
     for _ in 0..count {
         let key: Span = read_tstr_span(mut d, payload)?
         if span_eq_bytes(payload, key, b"id") {
             user_id = read_bstr_span(mut d, payload)?
             has_id = true
-        } else if span_eq_bytes(payload, key, b"name")
-            || span_eq_bytes(payload, key, b"displayName")
-            || span_eq_bytes(payload, key, b"icon")
-        {
+        } else if span_eq_bytes(payload, key, b"name") {
+            user_name = read_tstr_span(mut d, payload)?
+            has_name = true
+        } else if span_eq_bytes(payload, key, b"displayName") {
+            user_disp = read_tstr_span(mut d, payload)?
+            has_disp = true
+        } else if span_eq_bytes(payload, key, b"icon") {
             let _ = read_tstr_span(mut d, payload)?
         } else {
             skip_item(mut d, payload)?
         }
     }
-    if has_id { .Some(user_id) } else { .None }
+    if has_id {
+        .Some(UserEntityView {
+            id: user_id,
+            name: user_name,
+            has_name,
+            display_name: user_disp,
+            has_display_name: has_disp,
+        })
+    } else {
+        .None
+    }
 }
 
 priv fn parse_cred_params_has_es256(mut d: Decoder, payload: [u8]) -> bool fails { CborError } {
@@ -533,25 +894,82 @@ priv fn find_matching_cred_in_list(
     .None
 }
 
-priv fn parse_make_cred_options(mut d: Decoder, payload: [u8]) -> u8 {
+/// Collects all matching credentials for GetAssertion (allowList or newest-first RK scan).
+priv fn collect_assertion_matches(
+    payload: [u8],
+    params: GetAssertParams,
+    state: [u8],
+    rp_id_hash: [u8],
+    mut slots_out: [u8],
+) -> u64 {
+    let matched_count: u64 = 0
+    if params.has_allow_list {
+        let d: Decoder = Decoder { pos: params.allow_list_start, depth: 0, items: 0 }
+        let count: u64 = (try read_array_len(mut d, payload)).ok() ?? 0
+        for _ in 0..count {
+            let desc = try parse_cred_descriptor(mut d, payload)
+            let .Ok(opt_id) = desc else { break }
+            if opt_id is .Some(id_span) && id_span.len == CRED_ID_LEN {
+                let cid: [u8; 32] = [0; 32]
+                copy_range(mut cid, 0, payload, id_span.offset, CRED_ID_LEN)
+                let found = find_cred(state, rp_id_hash, cid)
+                if found is .Some(idx) {
+                    // Deduplicate slot index
+                    let dup: bool = false
+                    for j in 0..matched_count {
+                        if slots_out[j].to_u64() == idx {
+                            dup = true
+                        }
+                    }
+                    if !dup && matched_count < MAX_CREDS {
+                        slots_out[matched_count] = idx.to_u8()
+                        matched_count += 1
+                    }
+                }
+            }
+        }
+        return matched_count
+    }
+
+    // No allowList: return discoverable credentials (is_rk=1) newest-first (CTAP 2.0 §6.2)
+    let total: u64 = read_le16(state, 14).to_u64()
+    let rev: u64 = total
+    while rev > 0 {
+        let idx: u64 = rev - 1
+        let off: u64 = cred_offset(idx)
+        let is_rk: bool = (state[off + 96] & CRED_FLAG_RK) != 0
+        if is_rk && bytes_eq_range(state, off + CRED_ID_LEN, rp_id_hash, 0, HASH_LEN) {
+            if matched_count < MAX_CREDS {
+                slots_out[matched_count] = idx.to_u8()
+                matched_count += 1
+            }
+        }
+        rev -= 1
+    }
+    matched_count
+}
+
+priv fn parse_make_cred_options(mut d: Decoder, payload: [u8]) -> (u8, bool) {
     let mlen_r = try read_map_len(mut d, payload)
-    let .Ok(mlen) = mlen_r else { return CTAP2_ERR_INVALID_PARAMETER }
+    let .Ok(mlen) = mlen_r else { return (CTAP2_ERR_INVALID_PARAMETER, false) }
+    let rk: bool = false
     for _ in 0..mlen {
         let key_r = try read_tstr_span(mut d, payload)
-        let .Ok(key) = key_r else { return CTAP2_ERR_INVALID_PARAMETER }
+        let .Ok(key) = key_r else { return (CTAP2_ERR_INVALID_PARAMETER, false) }
         let val_r = try read_bool(mut d, payload)
-        let .Ok(val) = val_r else { return CTAP2_ERR_INVALID_PARAMETER }
+        let .Ok(val) = val_r else { return (CTAP2_ERR_INVALID_PARAMETER, false) }
         if span_eq_bytes(payload, key, b"rk") {
-            if val { return CTAP2_ERR_UNSUPPORTED_OPTION }
+            rk = val
         } else if span_eq_bytes(payload, key, b"uv") {
-            if val { return CTAP2_ERR_UNSUPPORTED_OPTION }
+            // CTAP 2.0 §6.1: ClientPIN authenticators reject built-in uv=true option
+            if val { return (CTAP2_ERR_UNSUPPORTED_OPTION, false) }
         } else if span_eq_bytes(payload, key, b"up") {
-            if !val { return CTAP2_ERR_UNSUPPORTED_OPTION }
+            if !val { return (CTAP2_ERR_UNSUPPORTED_OPTION, false) }
         } else {
-            return CTAP2_ERR_UNSUPPORTED_OPTION
+            return (CTAP2_ERR_UNSUPPORTED_OPTION, false)
         }
     }
-    CTAP2_OK
+    (CTAP2_OK, rk)
 }
 
 priv fn parse_get_assert_options(mut d: Decoder, payload: [u8]) -> (u8, bool) {
@@ -566,12 +984,51 @@ priv fn parse_get_assert_options(mut d: Decoder, payload: [u8]) -> (u8, bool) {
         if span_eq_bytes(payload, key, b"up") {
             up = val
         } else if span_eq_bytes(payload, key, b"uv") {
+            // CTAP 2.0 §6.2: ClientPIN-only authenticators reject options.uv=true with 0x2B
             if val { return (CTAP2_ERR_UNSUPPORTED_OPTION, true) }
         } else {
             return (CTAP2_ERR_UNSUPPORTED_OPTION, true)
         }
     }
     (CTAP2_OK, up)
+}
+
+priv fn parse_cose_ec2_pubkey(mut d: Decoder, payload: [u8]) -> Option<(Span, Span)> fails { CborError } {
+    let mlen: u64 = read_map_len(mut d, payload)?
+    let kty_ok: bool = false
+    let crv_ok: bool = false
+    let has_x: bool = false
+    let has_y: bool = false
+    let sx: Span = Span { offset: 0, len: 0 }
+    let sy: Span = Span { offset: 0, len: 0 }
+    for _ in 0..mlen {
+        let k: i64 = read_i64(mut d, payload)?
+        if k == 1 {
+            let v: u64 = read_uint(mut d, payload)?
+            if v == COSE_KTY_EC2 { kty_ok = true }
+        } else if k == 3 {
+            let v: i64 = read_i64(mut d, payload)?
+            if v != COSE_ALG_ECDH_ES_HKDF_256 { fail .InvalidType }
+        } else if k == -1 {
+            let v: u64 = read_uint(mut d, payload)?
+            if v == COSE_CRV_P256 { crv_ok = true }
+        } else if k == -2 {
+            sx = read_bstr_span(mut d, payload)?
+            if sx.len != COORD_LEN { fail .InvalidType }
+            has_x = true
+        } else if k == -3 {
+            sy = read_bstr_span(mut d, payload)?
+            if sy.len != COORD_LEN { fail .InvalidType }
+            has_y = true
+        } else {
+            skip_item(mut d, payload)?
+        }
+    }
+    if kty_ok && crv_ok && has_x && has_y {
+        .Some((sx, sy))
+    } else {
+        .None
+    }
 }
 
 priv fn parse_make_cred_request(payload: [u8]) -> Result<MakeCredParams, u8> {
@@ -589,11 +1046,22 @@ priv fn parse_make_cred_request(payload: [u8]) -> Result<MakeCredParams, u8> {
     let has_params: bool = false
     let cdh: Span = Span { offset: 0, len: 0 }
     let rp_id: Span = Span { offset: 0, len: 0 }
-    let user_id: Span = Span { offset: 0, len: 0 }
+    let user: UserEntityView = UserEntityView {
+        id: Span { offset: 0, len: 0 },
+        name: Span { offset: 0, len: 0 },
+        has_name: false,
+        display_name: Span { offset: 0, len: 0 },
+        has_display_name: false,
+    }
     let has_es256: bool = false
     let has_excl: bool = false
     let excl_start: u64 = 0
     let excl_len: u64 = 0
+    let rk: bool = false
+    let has_pin_auth: bool = false
+    let pin_auth: Span = Span { offset: 0, len: 0 }
+    let has_pin_proto: bool = false
+    let pin_proto: u64 = 0
 
     for _ in 0..mlen {
         let key_r = try read_uint(mut d, payload)
@@ -613,10 +1081,10 @@ priv fn parse_make_cred_request(payload: [u8]) -> Result<MakeCredParams, u8> {
             has_rp = true
         } else if key == 3 {
             let s_r = try parse_user_map(mut d, payload)
-            let .Ok(opt_s) = s_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
-            let .Some(s) = opt_s else { return .Err(CTAP2_ERR_MISSING_PARAMETER) }
-            if s.len > MAX_USER_ID_LEN { return .Err(CTAP2_ERR_INVALID_LENGTH) }
-            user_id = s
+            let .Ok(opt_u) = s_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            let .Some(u) = opt_u else { return .Err(CTAP2_ERR_MISSING_PARAMETER) }
+            if u.id.len > MAX_USER_ID_LEN { return .Err(CTAP2_ERR_INVALID_LENGTH) }
+            user = u
             has_user = true
         } else if key == 4 {
             let ok_r = try parse_cred_params_has_es256(mut d, payload)
@@ -630,10 +1098,19 @@ priv fn parse_make_cred_request(payload: [u8]) -> Result<MakeCredParams, u8> {
             excl_len = cnt
             has_excl = cnt > 0
         } else if key == 7 {
-            let rc: u8 = parse_make_cred_options(mut d, payload)
+            let (rc, rk_val) = parse_make_cred_options(mut d, payload)
             if rc != CTAP2_OK { return .Err(rc) }
-        } else if key == 8 || key == 9 {
-            return .Err(CTAP2_ERR_UNSUPPORTED_OPTION)
+            rk = rk_val
+        } else if key == 8 {
+            let s_r = try read_bstr_span(mut d, payload)
+            let .Ok(s) = s_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            pin_auth = s
+            has_pin_auth = true
+        } else if key == 9 {
+            let p_r = try read_uint(mut d, payload)
+            let .Ok(p) = p_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            pin_proto = p
+            has_pin_proto = true
         } else {
             let sk = try skip_item(mut d, payload)
             if sk is .Err(e) { return .Err(map_cbor_err(e)) }
@@ -646,13 +1123,21 @@ priv fn parse_make_cred_request(payload: [u8]) -> Result<MakeCredParams, u8> {
     if !has_es256 {
         return .Err(CTAP2_ERR_UNSUPPORTED_ALGORITHM)
     }
+    if has_pin_proto && pin_proto != PIN_PROTOCOL_V1 {
+        return .Err(CTAP2_ERR_INVALID_PARAMETER)
+    }
     .Ok(MakeCredParams {
         client_data_hash: cdh,
         rp_id,
-        user_id,
+        user,
         exclude_list_start: excl_start,
         exclude_list_len: excl_len,
         has_exclude_list: has_excl,
+        rk,
+        has_pin_auth,
+        pin_auth,
+        has_pin_proto,
+        pin_proto,
     })
 }
 
@@ -673,6 +1158,10 @@ priv fn parse_get_assert_request(payload: [u8]) -> Result<GetAssertParams, u8> {
     let allow_start: u64 = 0
     let allow_len: u64 = 0
     let up: bool = true
+    let has_pin_auth: bool = false
+    let pin_auth: Span = Span { offset: 0, len: 0 }
+    let has_pin_proto: bool = false
+    let pin_proto: u64 = 0
 
     for _ in 0..mlen {
         let key_r = try read_uint(mut d, payload)
@@ -699,8 +1188,16 @@ priv fn parse_get_assert_request(payload: [u8]) -> Result<GetAssertParams, u8> {
             let (rc, up_val) = parse_get_assert_options(mut d, payload)
             if rc != CTAP2_OK { return .Err(rc) }
             up = up_val
-        } else if key == 6 || key == 7 {
-            return .Err(CTAP2_ERR_UNSUPPORTED_OPTION)
+        } else if key == 6 {
+            let s_r = try read_bstr_span(mut d, payload)
+            let .Ok(s) = s_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            pin_auth = s
+            has_pin_auth = true
+        } else if key == 7 {
+            let p_r = try read_uint(mut d, payload)
+            let .Ok(p) = p_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            pin_proto = p
+            has_pin_proto = true
         } else {
             let sk = try skip_item(mut d, payload)
             if sk is .Err(e) { return .Err(map_cbor_err(e)) }
@@ -710,6 +1207,9 @@ priv fn parse_get_assert_request(payload: [u8]) -> Result<GetAssertParams, u8> {
     if !has_rp || !has_cdh {
         return .Err(CTAP2_ERR_MISSING_PARAMETER)
     }
+    if has_pin_proto && pin_proto != PIN_PROTOCOL_V1 {
+        return .Err(CTAP2_ERR_INVALID_PARAMETER)
+    }
     .Ok(GetAssertParams {
         rp_id,
         client_data_hash: cdh,
@@ -717,15 +1217,104 @@ priv fn parse_get_assert_request(payload: [u8]) -> Result<GetAssertParams, u8> {
         allow_list_len: allow_len,
         has_allow_list: has_allow,
         up,
+        has_pin_auth,
+        pin_auth,
+        has_pin_proto,
+        pin_proto,
+    })
+}
+
+priv fn parse_client_pin_request(payload: [u8]) -> Result<ClientPinParams, u8> {
+    if payload.len() == 0 { return .Err(CTAP2_ERR_MISSING_PARAMETER) }
+    let v = try validate_canonical_full(payload)
+    if v is .Err(e) { return .Err(map_cbor_err(e)) }
+
+    let d: Decoder = Decoder.new()
+    let mlen_r = try read_map_len(mut d, payload)
+    let .Ok(mlen) = mlen_r else { return .Err(CTAP2_ERR_INVALID_CBOR) }
+
+    let has_proto: bool = false
+    let has_sub: bool = false
+    let pin_proto: u64 = 0
+    let sub_cmd: u64 = 0
+    let has_peer_ka: bool = false
+    let peer_x: Span = Span { offset: 0, len: 0 }
+    let peer_y: Span = Span { offset: 0, len: 0 }
+    let has_pin_auth: bool = false
+    let pin_auth: Span = Span { offset: 0, len: 0 }
+    let has_new_pin_enc: bool = false
+    let new_pin_enc: Span = Span { offset: 0, len: 0 }
+    let has_pin_hash_enc: bool = false
+    let pin_hash_enc: Span = Span { offset: 0, len: 0 }
+
+    for _ in 0..mlen {
+        let key_r = try read_uint(mut d, payload)
+        let .Ok(key) = key_r else { return .Err(CTAP2_ERR_INVALID_CBOR) }
+        if key == 1 {
+            let p_r = try read_uint(mut d, payload)
+            let .Ok(p) = p_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            pin_proto = p
+            has_proto = true
+        } else if key == 2 {
+            let s_r = try read_uint(mut d, payload)
+            let .Ok(s) = s_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            sub_cmd = s
+            has_sub = true
+        } else if key == 3 {
+            let ka_r = try parse_cose_ec2_pubkey(mut d, payload)
+            let .Ok(opt_ka) = ka_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            let .Some((sx, sy)) = opt_ka else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            peer_x = sx
+            peer_y = sy
+            has_peer_ka = true
+        } else if key == 4 {
+            let s_r = try read_bstr_span(mut d, payload)
+            let .Ok(s) = s_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            pin_auth = s
+            has_pin_auth = true
+        } else if key == 5 {
+            let s_r = try read_bstr_span(mut d, payload)
+            let .Ok(s) = s_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            new_pin_enc = s
+            has_new_pin_enc = true
+        } else if key == 6 {
+            let s_r = try read_bstr_span(mut d, payload)
+            let .Ok(s) = s_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            pin_hash_enc = s
+            has_pin_hash_enc = true
+        } else {
+            let sk = try skip_item(mut d, payload)
+            if sk is .Err(e) { return .Err(map_cbor_err(e)) }
+        }
+    }
+
+    if !has_proto || !has_sub {
+        return .Err(CTAP2_ERR_MISSING_PARAMETER)
+    }
+    if pin_proto != PIN_PROTOCOL_V1 {
+        return .Err(CTAP2_ERR_INVALID_PARAMETER)
+    }
+    .Ok(ClientPinParams {
+        pin_proto,
+        sub_cmd,
+        has_peer_ka,
+        peer_x,
+        peer_y,
+        has_pin_auth,
+        pin_auth,
+        has_new_pin_enc,
+        new_pin_enc,
+        has_pin_hash_enc,
+        pin_hash_enc,
     })
 }
 
 /// Encodes CTAP2 GetInfo response:
-/// `{ 1: ["FIDO_2_0"], 3: AAGUID(16B), 4: {"rk": false, "up": true}, 5: 1024 }`.
-pub fn encode_get_info(mut resp: [u8]) -> Result<u64, u8> {
+/// `{ 1: ["FIDO_2_0"], 3: AAGUID(16B), 4: {"clientPin": <bool>, "rk": true, "up": true}, 5: 1024, 6: [1] }`.
+pub fn encode_get_info_with_pin(pin_set: bool, mut resp: [u8]) -> Result<u64, u8> {
     let e: Encoder = Encoder.new(resp)
     let r = try {
-        write_map_header(mut e, mut resp, 4)?
+        write_map_header(mut e, mut resp, 5)?
         // 1: ["FIDO_2_0"]
         write_uint(mut e, mut resp, 1)?
         write_array_header(mut e, mut resp, 1)?
@@ -733,23 +1322,524 @@ pub fn encode_get_info(mut resp: [u8]) -> Result<u64, u8> {
         // 3: AAGUID (16B)
         write_uint(mut e, mut resp, 3)?
         write_bstr(mut e, mut resp, AAGUID)?
-        // 4: {"rk": false, "up": true} (canonical order: "rk" < "up")
+        // 4: {"rk": true, "up": true, "clientPin": pin_set}
+        // CTAP2 canonical map key order: shorter tstr first ("rk" < "up" < "clientPin")
         write_uint(mut e, mut resp, 4)?
-        write_map_header(mut e, mut resp, 2)?
+        write_map_header(mut e, mut resp, 3)?
         write_tstr(mut e, mut resp, b"rk")?
-        write_bool(mut e, mut resp, false)?
+        write_bool(mut e, mut resp, true)?
         write_tstr(mut e, mut resp, b"up")?
         write_bool(mut e, mut resp, true)?
+        write_tstr(mut e, mut resp, b"clientPin")?
+        write_bool(mut e, mut resp, pin_set)?
         // 5: maxMsgSize = 1024
         write_uint(mut e, mut resp, 5)?
         write_uint(mut e, mut resp, MAX_MSG_SIZE)?
+        // 6: pinProtocols = [1]
+        write_uint(mut e, mut resp, 6)?
+        write_array_header(mut e, mut resp, 1)?
+        write_uint(mut e, mut resp, PIN_PROTOCOL_V1)?
     }
     if r is .Err(_) { return .Err(CTAP2_ERR_OTHER) }
     .Ok(e.written())
 }
 
+pub fn encode_get_info(mut resp: [u8]) -> Result<u64, u8> {
+    encode_get_info_with_pin(false, mut resp)
+}
+
+/// Validates decrypted `newPinEnc` (trailing NUL padding stripped, 4..=63 valid UTF-8 bytes).
+priv fn validate_decrypted_pin(plain: [u8]) -> Option<u64> {
+    if plain.len() < PIN_NEW_MIN_ENC_LEN || (plain.len() % 16) != 0 {
+        return .None
+    }
+    let pin_len: u64 = plain.len()
+    let saw_nul: bool = false
+    for i in 0..plain.len() {
+        if !saw_nul {
+            if plain[i] == 0 {
+                pin_len = i
+                saw_nul = true
+            }
+        } else {
+            if plain[i] != 0 {
+                return .None
+            }
+        }
+    }
+    if pin_len < PIN_MIN_LEN || pin_len > PIN_MAX_LEN {
+        return .None
+    }
+    if (try validate_utf8(plain, 0, pin_len)).is_err() {
+        return .None
+    }
+    .Some(pin_len)
+}
+
+priv fn ensure_ka_initialized(mut tx: TxContext) -> bool needs { CtapHal } {
+    if tx.ka_init == 1 {
+        return true
+    }
+    let priv32: [u8; 32] = [0; 32]
+    let x32: [u8; 32] = [0; 32]
+    let y32: [u8; 32] = [0; 32]
+    if !CtapHal.ecdsa_p256_keygen(mut priv32, mut x32, mut y32) {
+        zero_bytes(mut priv32)
+        return false
+    }
+    copy_range(mut tx.ka_priv, 0, priv32, 0, 32)
+    copy_range(mut tx.ka_pub, 0, x32, 0, 32)
+    copy_range(mut tx.ka_pub, 32, y32, 0, 32)
+    zero_bytes(mut priv32)
+    tx.ka_init = 1
+    true
+}
+
+priv fn compute_shared_secret(
+    mut tx: TxContext,
+    payload: [u8],
+    peer_x: Span,
+    peer_y: Span,
+    mut shared32: [u8],
+) -> bool needs { CtapHal } {
+    if !ensure_ka_initialized(mut tx) {
+        return false
+    }
+    let peer64: [u8; 64] = [0; 64]
+    copy_range(mut peer64, 0, payload, peer_x.offset, 32)
+    copy_range(mut peer64, 32, payload, peer_y.offset, 32)
+    CtapHal.ecdh_p256(tx.ka_priv, peer64, mut shared32)
+}
+
+/// Verifies `pinAuth` against active `pin_token` over `clientDataHash`.
+/// Tracks consecutive bad-token attempts (`consec_auth_fails >= 3 -> PIN_AUTH_BLOCKED`)
+/// without decrementing persisted PIN retries.
+priv fn verify_pin_token_auth(
+    mut tx: TxContext,
+    pin_set: bool,
+    payload: [u8],
+    cdh: Span,
+    pin_auth: Span,
+) -> Result<u8, u8> needs { CtapHal } {
+    if pin_auth.len == 0 {
+        return .Ok(UV_MODE_EMPTY_PROBE)
+    }
+    if !pin_set {
+        return .Err(CTAP2_ERR_PIN_NOT_SET)
+    }
+    if tx.consec_auth_fails >= PIN_MAX_CONSEC_FAILS || tx.consec_pin_fails >= PIN_MAX_CONSEC_FAILS {
+        return .Err(CTAP2_ERR_PIN_AUTH_BLOCKED)
+    }
+    if pin_auth.len != PIN_AUTH_LEN || tx.token_init != 1 {
+        tx.consec_auth_fails += 1
+        if tx.consec_auth_fails >= PIN_MAX_CONSEC_FAILS {
+            return .Err(CTAP2_ERR_PIN_AUTH_BLOCKED)
+        }
+        return .Err(CTAP2_ERR_PIN_AUTH_INVALID)
+    }
+    let mac: [u8; 32] = [0; 32]
+    let cdh_slice: [u8] = payload[cdh.offset..cdh.offset + cdh.len]
+    if !CtapHal.hmac_sha256(tx.pin_token, cdh_slice, mut mac) {
+        return .Err(CTAP2_ERR_OTHER)
+    }
+    let matched: bool = ct_eq_range(mac, 0, payload, pin_auth.offset, PIN_AUTH_LEN)
+    zero_bytes(mut mac)
+    if !matched {
+        tx.consec_auth_fails += 1
+        if tx.consec_auth_fails >= PIN_MAX_CONSEC_FAILS {
+            return .Err(CTAP2_ERR_PIN_AUTH_BLOCKED)
+        }
+        return .Err(CTAP2_ERR_PIN_AUTH_INVALID)
+    }
+    tx.consec_auth_fails = 0
+    .Ok(UV_MODE_VERIFIED)
+}
+
+/// Executes CTAP 2.0 ClientPIN (0x06) Protocol 1 subcommands.
+priv fn execute_client_pin(
+    mut tx: TxContext,
+    payload: [u8],
+    mut resp: [u8],
+) -> (u8, u64) needs { CtapHal } {
+    let parsed = parse_client_pin_request(payload)
+    let .Ok(p) = parsed else {
+        let .Err(code) = parsed else { return (CTAP2_ERR_OTHER, 0) }
+        return (code, 0)
+    }
+
+    let state: [u8; 2392] = [0; 2392]
+    if !load_verified_state(mut state) {
+        return (CTAP2_ERR_OTHER, 0)
+    }
+    let pin_set: bool = state[16] == 1
+    let retries: u8 = state[17]
+
+    if p.sub_cmd == PIN_SUB_GET_RETRIES {
+        zero_bytes(mut state)
+        let e: Encoder = Encoder.new(resp)
+        let er = try {
+            write_map_header(mut e, mut resp, 1)?
+            write_uint(mut e, mut resp, 3)?
+            write_uint(mut e, mut resp, retries.to_u64())?
+        }
+        if er is .Err(_) { return (CTAP2_ERR_OTHER, 0) }
+        return (CTAP2_OK, e.written())
+    }
+
+    if p.sub_cmd == PIN_SUB_GET_KEY_AGREEMENT {
+        zero_bytes(mut state)
+        if !ensure_ka_initialized(mut tx) {
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        let e: Encoder = Encoder.new(resp)
+        let er = try {
+            write_map_header(mut e, mut resp, 1)?
+            write_uint(mut e, mut resp, 1)?
+            write_map_header(mut e, mut resp, 5)?
+            write_uint(mut e, mut resp, 1)?
+            write_uint(mut e, mut resp, COSE_KTY_EC2)?
+            write_uint(mut e, mut resp, 3)?
+            write_i64(mut e, mut resp, COSE_ALG_ECDH_ES_HKDF_256)?
+            write_i64(mut e, mut resp, -1)?
+            write_uint(mut e, mut resp, COSE_CRV_P256)?
+            write_i64(mut e, mut resp, -2)?
+            write_bstr(mut e, mut resp, tx.ka_pub[0..32])?
+            write_i64(mut e, mut resp, -3)?
+            write_bstr(mut e, mut resp, tx.ka_pub[32..64])?
+        }
+        if er is .Err(_) { return (CTAP2_ERR_OTHER, 0) }
+        return (CTAP2_OK, e.written())
+    }
+
+    if p.sub_cmd == PIN_SUB_SET_PIN {
+        if !p.has_peer_ka || !p.has_pin_auth || !p.has_new_pin_enc {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_MISSING_PARAMETER, 0)
+        }
+        if pin_set {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_PIN_AUTH_INVALID, 0)
+        }
+        if p.pin_auth.len != PIN_AUTH_LEN
+            || p.new_pin_enc.len < PIN_NEW_MIN_ENC_LEN
+            || p.new_pin_enc.len > PIN_NEW_MAX_ENC_LEN
+            || (p.new_pin_enc.len % 16) != 0
+        {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_INVALID_LENGTH, 0)
+        }
+        let shared: [u8; 32] = [0; 32]
+        if !compute_shared_secret(mut tx, payload, p.peer_x, p.peer_y, mut shared) {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_INVALID_PARAMETER, 0)
+        }
+        let mac: [u8; 32] = [0; 32]
+        let enc_slice: [u8] = payload[p.new_pin_enc.offset..p.new_pin_enc.offset + p.new_pin_enc.len]
+        let mac_ok: bool = CtapHal.hmac_sha256(shared, enc_slice, mut mac)
+            && ct_eq_range(mac, 0, payload, p.pin_auth.offset, PIN_AUTH_LEN)
+        zero_bytes(mut mac)
+        if !mac_ok {
+            zero_bytes(mut shared)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_PIN_AUTH_INVALID, 0)
+        }
+        let plain: [u8; 128] = [0; 128]
+        if !CtapHal.aes256_cbc_crypt(shared, false, enc_slice, mut plain[0..p.new_pin_enc.len]) {
+            zero_bytes(mut shared)
+            zero_bytes(mut plain)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        zero_bytes(mut shared)
+        let pin_len_opt = validate_decrypted_pin(plain[0..p.new_pin_enc.len])
+        let .Some(pin_len) = pin_len_opt else {
+            zero_bytes(mut plain)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_PIN_POLICY_VIOLATION, 0)
+        }
+        let new_hash: [u8; 32] = [0; 32]
+        if !CtapHal.sha256(plain[0..pin_len], mut new_hash) {
+            zero_bytes(mut plain)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        zero_bytes(mut plain)
+
+        let gen: u32 = read_le32(state, 6)
+        if gen == 0xFFFF_FFFF {
+            zero_bytes(mut new_hash)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        write_le32(mut state, 6, gen + 1)
+        state[16] = 1
+        state[17] = PIN_MAX_RETRIES
+        copy_range(mut state, 20, new_hash, 0, HASH_LEN)
+        zero_bytes(mut new_hash)
+        finalize_state_crc(mut state)
+        // Use reset_state so old no-PIN Flash slot is wiped after new slot commits
+        let saved: bool = CtapHal.reset_state(state)
+        zero_bytes(mut state)
+        if !saved {
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        invalidate_pin_token(mut tx)
+        tx.consec_pin_fails = 0
+        tx.consec_auth_fails = 0
+        return (CTAP2_OK, 0)
+    }
+
+    if p.sub_cmd == PIN_SUB_CHANGE_PIN {
+        if !p.has_peer_ka || !p.has_pin_auth || !p.has_new_pin_enc || !p.has_pin_hash_enc {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_MISSING_PARAMETER, 0)
+        }
+        if !pin_set {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_PIN_NOT_SET, 0)
+        }
+        if retries == 0 {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_PIN_BLOCKED, 0)
+        }
+        if tx.consec_pin_fails >= PIN_MAX_CONSEC_FAILS {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_PIN_AUTH_BLOCKED, 0)
+        }
+        if p.pin_auth.len != PIN_AUTH_LEN
+            || p.pin_hash_enc.len != PIN_HASH_ENC_LEN
+            || p.new_pin_enc.len < PIN_NEW_MIN_ENC_LEN
+            || p.new_pin_enc.len > PIN_NEW_MAX_ENC_LEN
+            || (p.new_pin_enc.len % 16) != 0
+        {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_INVALID_LENGTH, 0)
+        }
+        let shared: [u8; 32] = [0; 32]
+        if !compute_shared_secret(mut tx, payload, p.peer_x, p.peer_y, mut shared) {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_INVALID_PARAMETER, 0)
+        }
+        // Verify pinAuth = LEFT(HMAC(sharedSecret, newPinEnc || pinHashEnc), 16) BEFORE decrementing retries
+        let mac_in: [u8; 144] = [0; 144]
+        let mac_in_len: u64 = p.new_pin_enc.len + PIN_HASH_ENC_LEN
+        copy_range(mut mac_in, 0, payload, p.new_pin_enc.offset, p.new_pin_enc.len)
+        copy_range(mut mac_in, p.new_pin_enc.len, payload, p.pin_hash_enc.offset, PIN_HASH_ENC_LEN)
+        let mac: [u8; 32] = [0; 32]
+        let mac_ok: bool = CtapHal.hmac_sha256(shared, mac_in[0..mac_in_len], mut mac)
+            && ct_eq_range(mac, 0, payload, p.pin_auth.offset, PIN_AUTH_LEN)
+        zero_bytes(mut mac)
+        zero_bytes(mut mac_in)
+        if !mac_ok {
+            zero_bytes(mut shared)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_PIN_AUTH_INVALID, 0)
+        }
+
+        // Fail-closed: decrement pin_retries and persist BEFORE comparing old PIN hash
+        let gen: u32 = read_le32(state, 6)
+        if gen >= 0xFFFF_FFFE {
+            zero_bytes(mut shared)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        let dec_retries: u8 = retries - 1
+        write_le32(mut state, 6, gen + 1)
+        state[17] = dec_retries
+        finalize_state_crc(mut state)
+        if !CtapHal.reset_state(state) {
+            zero_bytes(mut shared)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+
+        let dec_hash: [u8; 16] = [0; 16]
+        let hash_enc_slice: [u8] = payload[p.pin_hash_enc.offset..p.pin_hash_enc.offset + PIN_HASH_ENC_LEN]
+        if !CtapHal.aes256_cbc_crypt(shared, false, hash_enc_slice, mut dec_hash) {
+            zero_bytes(mut shared)
+            zero_bytes(mut dec_hash)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        let pin_match: bool = ct_eq_range(dec_hash, 0, state, 20, PIN_HASH_ENC_LEN)
+        zero_bytes(mut dec_hash)
+        if !pin_match {
+            zero_bytes(mut shared)
+            zero_bytes(mut state)
+            // Regenerate ECDH keypair on EVERY wrong PIN guess (CTAP 2.0 §5.5.6)
+            invalidate_ka(mut tx)
+            tx.consec_pin_fails += 1
+            if dec_retries == 0 {
+                return (CTAP2_ERR_PIN_BLOCKED, 0)
+            }
+            if tx.consec_pin_fails >= PIN_MAX_CONSEC_FAILS {
+                return (CTAP2_ERR_PIN_AUTH_BLOCKED, 0)
+            }
+            return (CTAP2_ERR_PIN_INVALID, 0)
+        }
+
+        // Old PIN matched: restore retries to 8 and clear consecutive failures
+        tx.consec_pin_fails = 0
+        tx.consec_auth_fails = 0
+        write_le32(mut state, 6, gen + 2)
+        state[17] = PIN_MAX_RETRIES
+
+        let plain: [u8; 128] = [0; 128]
+        let new_enc_slice: [u8] = payload[p.new_pin_enc.offset..p.new_pin_enc.offset + p.new_pin_enc.len]
+        if !CtapHal.aes256_cbc_crypt(shared, false, new_enc_slice, mut plain[0..p.new_pin_enc.len]) {
+            zero_bytes(mut shared)
+            zero_bytes(mut plain)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        zero_bytes(mut shared)
+        let pin_len_opt = validate_decrypted_pin(plain[0..p.new_pin_enc.len])
+        let .Some(pin_len) = pin_len_opt else {
+            // Even when new PIN violates policy, persist restored pin_retries = 8 while keeping old PIN
+            zero_bytes(mut plain)
+            finalize_state_crc(mut state)
+            let _ = CtapHal.reset_state(state)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_PIN_POLICY_VIOLATION, 0)
+        }
+
+        let new_hash: [u8; 32] = [0; 32]
+        if !CtapHal.sha256(plain[0..pin_len], mut new_hash) {
+            zero_bytes(mut plain)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        zero_bytes(mut plain)
+        copy_range(mut state, 20, new_hash, 0, HASH_LEN)
+        zero_bytes(mut new_hash)
+        finalize_state_crc(mut state)
+        let saved: bool = CtapHal.reset_state(state)
+        zero_bytes(mut state)
+        if !saved {
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        invalidate_pin_token(mut tx)
+        return (CTAP2_OK, 0)
+    }
+
+    if p.sub_cmd == PIN_SUB_GET_PIN_TOKEN {
+        if !p.has_peer_ka || !p.has_pin_hash_enc {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_MISSING_PARAMETER, 0)
+        }
+        if !pin_set {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_PIN_NOT_SET, 0)
+        }
+        if retries == 0 {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_PIN_BLOCKED, 0)
+        }
+        if tx.consec_pin_fails >= PIN_MAX_CONSEC_FAILS {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_PIN_AUTH_BLOCKED, 0)
+        }
+        if p.pin_hash_enc.len != PIN_HASH_ENC_LEN {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_INVALID_LENGTH, 0)
+        }
+        let shared: [u8; 32] = [0; 32]
+        if !compute_shared_secret(mut tx, payload, p.peer_x, p.peer_y, mut shared) {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_INVALID_PARAMETER, 0)
+        }
+
+        // Fail-closed: decrement pin_retries and persist BEFORE comparing pinHashEnc
+        let gen: u32 = read_le32(state, 6)
+        if gen >= 0xFFFF_FFFE {
+            zero_bytes(mut shared)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        let dec_retries: u8 = retries - 1
+        write_le32(mut state, 6, gen + 1)
+        state[17] = dec_retries
+        finalize_state_crc(mut state)
+        if !CtapHal.reset_state(state) {
+            zero_bytes(mut shared)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+
+        let dec_hash: [u8; 16] = [0; 16]
+        let hash_enc_slice: [u8] = payload[p.pin_hash_enc.offset..p.pin_hash_enc.offset + PIN_HASH_ENC_LEN]
+        if !CtapHal.aes256_cbc_crypt(shared, false, hash_enc_slice, mut dec_hash) {
+            zero_bytes(mut shared)
+            zero_bytes(mut dec_hash)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        let pin_match: bool = ct_eq_range(dec_hash, 0, state, 20, PIN_HASH_ENC_LEN)
+        zero_bytes(mut dec_hash)
+        if !pin_match {
+            zero_bytes(mut shared)
+            zero_bytes(mut state)
+            invalidate_ka(mut tx)
+            tx.consec_pin_fails += 1
+            if dec_retries == 0 {
+                return (CTAP2_ERR_PIN_BLOCKED, 0)
+            }
+            if tx.consec_pin_fails >= PIN_MAX_CONSEC_FAILS {
+                return (CTAP2_ERR_PIN_AUTH_BLOCKED, 0)
+            }
+            return (CTAP2_ERR_PIN_INVALID, 0)
+        }
+
+        // Match: restore pin_retries = 8, clear consecutive fails, persist
+        tx.consec_pin_fails = 0
+        tx.consec_auth_fails = 0
+        write_le32(mut state, 6, gen + 2)
+        state[17] = PIN_MAX_RETRIES
+        finalize_state_crc(mut state)
+        let saved: bool = CtapHal.reset_state(state)
+        zero_bytes(mut state)
+        if !saved {
+            zero_bytes(mut shared)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+
+        if tx.token_init != 1 {
+            let tok: [u8; 32] = [0; 32]
+            if !CtapHal.random_bytes(mut tok) {
+                zero_bytes(mut shared)
+                return (CTAP2_ERR_OTHER, 0)
+            }
+            copy_range(mut tx.pin_token, 0, tok, 0, PIN_TOKEN_LEN)
+            zero_bytes(mut tok)
+            tx.token_init = 1
+        }
+
+        let enc_tok: [u8; 32] = [0; 32]
+        if !CtapHal.aes256_cbc_crypt(shared, true, tx.pin_token, mut enc_tok) {
+            zero_bytes(mut shared)
+            zero_bytes(mut enc_tok)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        zero_bytes(mut shared)
+
+        let e: Encoder = Encoder.new(resp)
+        let er = try {
+            write_map_header(mut e, mut resp, 1)?
+            write_uint(mut e, mut resp, 2)?
+            write_bstr(mut e, mut resp, enc_tok)?
+        }
+        zero_bytes(mut enc_tok)
+        if er is .Err(_) { return (CTAP2_ERR_OTHER, 0) }
+        return (CTAP2_OK, e.written())
+    }
+
+    zero_bytes(mut state)
+    (CTAP2_ERR_INVALID_PARAMETER, 0)
+}
+
 priv fn build_attested_auth_data(
     rp_id_hash: [u8],
+    flags: u8,
     sign_counter: u32,
     cred_id: [u8],
     pub_x: [u8],
@@ -758,7 +1848,7 @@ priv fn build_attested_auth_data(
 ) -> Result<u64, u8> {
     if out.len() < ATTESTED_AUTH_DATA_LEN { return .Err(CTAP2_ERR_OTHER) }
     copy_range(mut out, 0, rp_id_hash, 0, HASH_LEN)
-    out[32] = FLAG_UP | FLAG_AT
+    out[32] = flags
     write_be32(mut out, 33, sign_counter)
     copy_range(mut out, 37, AAGUID, 0, AAGUID_LEN)
     write_be16(mut out, 53, CRED_ID_LEN.to_u16())
@@ -787,30 +1877,45 @@ priv fn build_attested_auth_data(
     .Ok(87 + cose_len)
 }
 
-/// Executes MakeCredential after consuming a fresh transaction-bound `UserPresenceToken`.
+/// Executes MakeCredential after consuming a fresh transaction-bound `UserPresenceToken`
+/// and optional `UserVerificationToken`.
 priv fn execute_make_credential(
     move tok: UserPresenceToken,
+    move uv_tok: Option<UserVerificationToken>,
     expected_tx_id: u32,
     payload: [u8],
     mut resp: [u8],
 ) -> (u8, u64) needs { CtapHal } {
-    if !consume_up_token(move tok, expected_tx_id) {
+    let up_ok: bool = consume_up_token(move tok, expected_tx_id)
+    let uv_ok: bool = match uv_tok {
+        .Some(ut) => consume_uv_token(move ut, expected_tx_id)
+        .None => false
+    }
+    if !up_ok {
         return (CTAP2_ERR_OTHER, 0)
     }
+
     let parsed = parse_make_cred_request(payload)
     let .Ok(params) = parsed else {
         let .Err(code) = parsed else { return (CTAP2_ERR_OTHER, 0) }
         return (code, 0)
     }
 
+    let state: [u8; 2392] = [0; 2392]
+    if !load_verified_state(mut state) {
+        return (CTAP2_ERR_OTHER, 0)
+    }
+    let pin_set: bool = state[16] == 1
+    // Guardrail: if PIN is set, UV token MUST have been consumed
+    if pin_set && !uv_ok {
+        zero_bytes(mut state)
+        return (CTAP2_ERR_PIN_REQUIRED, 0)
+    }
+
     let rp_id_hash: [u8; 32] = [0; 32]
     let rp_slice = payload[params.rp_id.offset..params.rp_id.offset + params.rp_id.len]
     if !CtapHal.sha256(rp_slice, mut rp_id_hash) {
-        return (CTAP2_ERR_OTHER, 0)
-    }
-
-    let state: [u8; 788] = [0; 788]
-    if !load_verified_state(mut state) {
+        zero_bytes(mut state)
         return (CTAP2_ERR_OTHER, 0)
     }
 
@@ -825,6 +1930,16 @@ priv fn execute_make_credential(
         if excluded is .Some(_) {
             zero_bytes(mut state)
             return (CTAP2_ERR_CREDENTIAL_EXCLUDED, 0)
+        }
+    }
+
+    // For rk=true: overwrite existing discoverable credential with same (rpIdHash, userId)
+    // by removing it and appending the new credential at the end (preserving newest-first order).
+    let uid_slice: [u8] = payload[params.user.id.offset..params.user.id.offset + params.user.id.len]
+    if params.rk {
+        let existing = find_rk_by_rp_user(state, rp_id_hash, uid_slice)
+        if existing is .Some(old_idx) {
+            remove_cred_slot(mut state, old_idx)
         }
     }
 
@@ -854,11 +1969,30 @@ priv fn execute_make_credential(
         return (CTAP2_ERR_OTHER, 0)
     }
 
-    // Append new credential record and persist before emitting response
+    // Write new credential record at tail (newest index)
     let off: u64 = cred_offset(cred_count)
+    for b in 0..CRED_RECORD_LEN {
+        state[off + b] = 0
+    }
     copy_range(mut state, off, cred_id, 0, CRED_ID_LEN)
     copy_range(mut state, off + CRED_ID_LEN, rp_id_hash, 0, HASH_LEN)
     copy_range(mut state, off + CRED_ID_LEN + HASH_LEN, priv_key, 0, PRIV_KEY_LEN)
+    if params.rk {
+        state[off + 96] = CRED_FLAG_RK
+        state[off + 97] = params.user.id.len.to_u8()
+        copy_range(mut state, off + 100, payload, params.user.id.offset, params.user.id.len)
+        if params.user.has_name {
+            let nlen: u64 = if params.user.name.len > MAX_USER_NAME_LEN { MAX_USER_NAME_LEN } else { params.user.name.len }
+            state[off + 98] = nlen.to_u8()
+            copy_range(mut state, off + 164, payload, params.user.name.offset, nlen)
+        }
+        if params.user.has_display_name {
+            let dlen: u64 = if params.user.display_name.len > MAX_USER_DISP_LEN { MAX_USER_DISP_LEN } else { params.user.display_name.len }
+            state[off + 99] = dlen.to_u8()
+            copy_range(mut state, off + 228, payload, params.user.display_name.offset, dlen)
+        }
+    }
+
     write_le32(mut state, 6, gen + 1)
     write_le16(mut state, 14, (cred_count + 1).to_u16())
     finalize_state_crc(mut state)
@@ -870,15 +2004,15 @@ priv fn execute_make_credential(
         return (CTAP2_ERR_OTHER, 0)
     }
 
+    let flags: u8 = FLAG_UP | FLAG_AT | (if uv_ok { FLAG_UV } else { 0 })
     let auth_data: [u8; 164] = [0; 164]
-    let ad_r = build_attested_auth_data(rp_id_hash, sign_counter, cred_id, pub_x, pub_y, mut auth_data)
+    let ad_r = build_attested_auth_data(rp_id_hash, flags, sign_counter, cred_id, pub_x, pub_y, mut auth_data)
     let .Ok(ad_len) = ad_r else {
         zero_bytes(mut priv_key)
         return (CTAP2_ERR_OTHER, 0)
     }
 
-    // Packed self-attestation (WebAuthn §8.2 / CTAP 2.0 §6.1):
-    // sign SHA-256(authData || clientDataHash) with the newly minted credential key.
+    // Packed self-attestation (WebAuthn §8.2 / CTAP 2.0 §6.1)
     let to_sign: [u8; 196] = [0; 196]
     copy_range(mut to_sign, 0, auth_data, 0, ad_len)
     copy_range(mut to_sign, ad_len, payload, params.client_data_hash.offset, HASH_LEN)
@@ -899,13 +2033,10 @@ priv fn execute_make_credential(
     let e: Encoder = Encoder.new(resp)
     let enc_r = try {
         write_map_header(mut e, mut resp, 3)?
-        // 1: "packed"
         write_uint(mut e, mut resp, 1)?
         write_tstr(mut e, mut resp, b"packed")?
-        // 2: authData
         write_uint(mut e, mut resp, 2)?
         write_bstr(mut e, mut resp, auth_data[0..ad_len])?
-        // 3: {"alg": -7, "sig": DER_sig} (canonical: "alg" < "sig")
         write_uint(mut e, mut resp, 3)?
         write_map_header(mut e, mut resp, 2)?
         write_tstr(mut e, mut resp, b"alg")?
@@ -919,71 +2050,65 @@ priv fn execute_make_credential(
     (CTAP2_OK, e.written())
 }
 
-/// Core assertion signing helper. Caller supplies the exact `up_flag`:
-/// only `sign_assertion_with_up` (consuming `UserPresenceToken`) passes `FLAG_UP`.
-priv fn sign_assertion_common(
-    up_flag: u8,
-    payload: [u8],
-    params: GetAssertParams,
+/// Signs and encodes a single assertion for `slot_idx`.
+/// `include_user`: true for discoverable (no allowList) assertions.
+/// `num_creds`: > 1 only on the first GetAssertion response (never on GetNextAssertion).
+priv fn sign_assertion_slot(
+    mut state: [u8],
+    slot_idx: u64,
+    rp_id_hash: [u8],
+    cdh: [u8],
+    auth_flags: u8,
+    include_user: bool,
+    num_creds: u64,
     mut resp: [u8],
 ) -> (u8, u64) needs { CtapHal } {
-    if !params.has_allow_list {
+    let cred_count: u64 = read_le16(state, 14).to_u64()
+    if slot_idx >= cred_count {
         return (CTAP2_ERR_NO_CREDENTIALS, 0)
     }
-
-    let rp_id_hash: [u8; 32] = [0; 32]
-    let rp_slice = payload[params.rp_id.offset..params.rp_id.offset + params.rp_id.len]
-    if !CtapHal.sha256(rp_slice, mut rp_id_hash) {
-        return (CTAP2_ERR_OTHER, 0)
-    }
-
-    let state: [u8; 788] = [0; 788]
-    if !load_verified_state(mut state) {
-        return (CTAP2_ERR_OTHER, 0)
-    }
-
-    let matched = find_matching_cred_in_list(
-        payload,
-        params.allow_list_start,
-        state,
-        rp_id_hash,
-    )
-    let .Some(idx) = matched else {
-        zero_bytes(mut state)
-        return (CTAP2_ERR_NO_CREDENTIALS, 0)
-    }
-
     let gen: u32 = read_le32(state, 6)
     let sign_counter: u32 = read_le32(state, 10)
     if gen == 0xFFFF_FFFF || sign_counter == 0xFFFF_FFFF {
-        zero_bytes(mut state)
         return (CTAP2_ERR_OTHER, 0)
     }
     let next_counter: u32 = sign_counter + 1
 
-    let off: u64 = cred_offset(idx)
+    let off: u64 = cred_offset(slot_idx)
     let cred_id: [u8; 32] = [0; 32]
     let priv_key: [u8; 32] = [0; 32]
     copy_range(mut cred_id, 0, state, off, CRED_ID_LEN)
     copy_range(mut priv_key, 0, state, off + CRED_ID_LEN + HASH_LEN, PRIV_KEY_LEN)
+
+    let uid_len: u64 = state[off + 97].to_u64()
+    let uname_len: u64 = state[off + 98].to_u64()
+    let udisp_len: u64 = state[off + 99].to_u64()
+    let uid_buf: [u8; 64] = [0; 64]
+    let uname_buf: [u8; 64] = [0; 64]
+    let udisp_buf: [u8; 64] = [0; 64]
+    if include_user {
+        copy_range(mut uid_buf, 0, state, off + 100, uid_len)
+        if (auth_flags & FLAG_UV) != 0 {
+            copy_range(mut uname_buf, 0, state, off + 164, uname_len)
+            copy_range(mut udisp_buf, 0, state, off + 228, udisp_len)
+        }
+    }
 
     // Persist incremented signCount BEFORE signing (fail-closed)
     write_le32(mut state, 6, gen + 1)
     write_le32(mut state, 10, next_counter)
     finalize_state_crc(mut state)
     let saved: bool = CtapHal.save_state(state)
-    zero_bytes(mut state)
     if !saved {
         zero_bytes(mut priv_key)
         return (CTAP2_ERR_OTHER, 0)
     }
 
-    // Build authData (37B) || clientDataHash (32B) and hash once
     let to_sign: [u8; 69] = [0; 69]
     copy_range(mut to_sign, 0, rp_id_hash, 0, HASH_LEN)
-    to_sign[32] = up_flag
+    to_sign[32] = auth_flags
     write_be32(mut to_sign, 33, next_counter)
-    copy_range(mut to_sign, ASSERTION_AUTH_DATA_LEN, payload, params.client_data_hash.offset, HASH_LEN)
+    copy_range(mut to_sign, ASSERTION_AUTH_DATA_LEN, cdh, 0, HASH_LEN)
 
     let digest: [u8; 32] = [0; 32]
     if !CtapHal.sha256(to_sign, mut digest) {
@@ -998,10 +2123,13 @@ priv fn sign_assertion_common(
         return (CTAP2_ERR_OTHER, 0)
     }
 
+    let uv_on: bool = (auth_flags & FLAG_UV) != 0
+    let map_len: u64 = 3 + (if include_user { 1 } else { 0 }) + (if num_creds > 1 { 1 } else { 0 })
+
     let e: Encoder = Encoder.new(resp)
     let enc_r = try {
-        write_map_header(mut e, mut resp, 3)?
-        // 1: {"id": credId, "type": "public-key"} (canonical: "id" < "type")
+        write_map_header(mut e, mut resp, map_len)?
+        // 1: {"id": credId, "type": "public-key"}
         write_uint(mut e, mut resp, 1)?
         write_map_header(mut e, mut resp, 2)?
         write_tstr(mut e, mut resp, b"id")?
@@ -1014,6 +2142,30 @@ priv fn sign_assertion_common(
         // 3: ASN.1 DER signature
         write_uint(mut e, mut resp, 3)?
         write_bstr(mut e, mut resp, sig_buf[0..sig_len])?
+        // 4: user entity (discoverable only; privacy: name/displayName only when UV=1)
+        if include_user {
+            write_uint(mut e, mut resp, 4)?
+            let ufields: u64 = 1
+                + (if uv_on && uname_len > 0 { 1 } else { 0 })
+                + (if uv_on && udisp_len > 0 { 1 } else { 0 })
+            write_map_header(mut e, mut resp, ufields)?
+            // Canonical key order: "id" (len 2) < "name" (len 4) < "displayName" (len 11)
+            write_tstr(mut e, mut resp, b"id")?
+            write_bstr(mut e, mut resp, uid_buf[0..uid_len])?
+            if uv_on && uname_len > 0 {
+                write_tstr(mut e, mut resp, b"name")?
+                write_tstr(mut e, mut resp, uname_buf[0..uname_len])?
+            }
+            if uv_on && udisp_len > 0 {
+                write_tstr(mut e, mut resp, b"displayName")?
+                write_tstr(mut e, mut resp, udisp_buf[0..udisp_len])?
+            }
+        }
+        // 5: numberOfCredentials (only when > 1 on initial GetAssertion)
+        if num_creds > 1 {
+            write_uint(mut e, mut resp, 5)?
+            write_uint(mut e, mut resp, num_creds)?
+        }
     }
     if enc_r is .Err(_) {
         return (CTAP2_ERR_OTHER, 0)
@@ -1021,14 +2173,77 @@ priv fn sign_assertion_common(
     (CTAP2_OK, e.written())
 }
 
-/// Emitting `UP=1` requires consuming a fresh transaction-bound `UserPresenceToken`.
+priv fn execute_get_assertion_common(
+    mut tx: TxContext,
+    auth_flags: u8,
+    payload: [u8],
+    params: GetAssertParams,
+    mut resp: [u8],
+) -> (u8, u64) needs { CtapHal } {
+    let rp_id_hash: [u8; 32] = [0; 32]
+    let rp_slice = payload[params.rp_id.offset..params.rp_id.offset + params.rp_id.len]
+    if !CtapHal.sha256(rp_slice, mut rp_id_hash) {
+        return (CTAP2_ERR_OTHER, 0)
+    }
+
+    let state: [u8; 2392] = [0; 2392]
+    if !load_verified_state(mut state) {
+        return (CTAP2_ERR_OTHER, 0)
+    }
+
+    let slots: [u8; 8] = [0; 8]
+    let matched: u64 = collect_assertion_matches(payload, params, state, rp_id_hash, mut slots)
+    if matched == 0 {
+        zero_bytes(mut state)
+        return (CTAP2_ERR_NO_CREDENTIALS, 0)
+    }
+
+    let cdh: [u8; 32] = [0; 32]
+    copy_range(mut cdh, 0, payload, params.client_data_hash.offset, HASH_LEN)
+    let include_user: bool = !params.has_allow_list
+
+    let (rc, written) = sign_assertion_slot(
+        mut state,
+        slots[0].to_u64(),
+        rp_id_hash,
+        cdh,
+        auth_flags,
+        include_user,
+        if include_user { matched } else { 1 },
+        mut resp,
+    )
+    zero_bytes(mut state)
+
+    if rc == CTAP2_OK && include_user && matched > 1 {
+        tx.cursor_active = 1
+        tx.cursor_flags = auth_flags
+        tx.cursor_total = matched.to_u8()
+        tx.cursor_next = 1
+        tx.cursor_start_ms = CtapHal.uptime_ms()
+        copy_range(mut tx.cursor_rp_hash, 0, rp_id_hash, 0, HASH_LEN)
+        copy_range(mut tx.cursor_cdh, 0, cdh, 0, HASH_LEN)
+        copy_range(mut tx.cursor_slots, 0, slots, 0, MAX_CREDS)
+    } else {
+        clear_cursor(mut tx)
+    }
+
+    (rc, written)
+}
+
 priv fn execute_get_assertion_with_up(
+    mut tx: TxContext,
     move tok: UserPresenceToken,
+    move uv_tok: Option<UserVerificationToken>,
     expected_tx_id: u32,
     payload: [u8],
     mut resp: [u8],
 ) -> (u8, u64) needs { CtapHal } {
-    if !consume_up_token(move tok, expected_tx_id) {
+    let up_ok: bool = consume_up_token(move tok, expected_tx_id)
+    let uv_ok: bool = match uv_tok {
+        .Some(ut) => consume_uv_token(move ut, expected_tx_id)
+        .None => false
+    }
+    if !up_ok {
         return (CTAP2_ERR_OTHER, 0)
     }
     let parsed = parse_get_assert_request(payload)
@@ -1036,36 +2251,89 @@ priv fn execute_get_assertion_with_up(
         let .Err(code) = parsed else { return (CTAP2_ERR_OTHER, 0) }
         return (code, 0)
     }
-    sign_assertion_common(FLAG_UP, payload, params, mut resp)
+    let flags: u8 = FLAG_UP | (if uv_ok { FLAG_UV } else { 0 })
+    execute_get_assertion_common(mut tx, flags, payload, params, mut resp)
 }
 
-/// Silent GetAssertion (`options.up = false` per CTAP2.0 §6.2):
-/// emits `UP=0` (never claims UP=1) and returns 0x2E without touch if no cred matches.
 priv fn execute_get_assertion_silent(
+    mut tx: TxContext,
+    move uv_tok: Option<UserVerificationToken>,
+    expected_tx_id: u32,
     payload: [u8],
     mut resp: [u8],
 ) -> (u8, u64) needs { CtapHal } {
+    let uv_ok: bool = match uv_tok {
+        .Some(ut) => consume_uv_token(move ut, expected_tx_id)
+        .None => false
+    }
     let parsed = parse_get_assert_request(payload)
     let .Ok(params) = parsed else {
         let .Err(code) = parsed else { return (CTAP2_ERR_OTHER, 0) }
         return (code, 0)
     }
     if params.up {
-        // Guardrail: cannot execute silent path when request requires UP.
         return (CTAP2_ERR_OTHER, 0)
     }
-    sign_assertion_common(0x00, payload, params, mut resp)
+    let flags: u8 = if uv_ok { FLAG_UV } else { 0 }
+    execute_get_assertion_common(mut tx, flags, payload, params, mut resp)
+}
+
+priv fn execute_get_next_assertion(
+    mut tx: TxContext,
+    mut resp: [u8],
+) -> (u8, u64) needs { CtapHal } {
+    if tx.cursor_active != 1 || tx.cursor_next >= tx.cursor_total {
+        clear_cursor(mut tx)
+        return (CTAP2_ERR_NOT_ALLOWED, 0)
+    }
+    let now_ms: u32 = CtapHal.uptime_ms()
+    if elapsed_ms(now_ms, tx.cursor_start_ms) >= ASSERT_CURSOR_TIMEOUT_MS {
+        clear_cursor(mut tx)
+        return (CTAP2_ERR_NOT_ALLOWED, 0)
+    }
+
+    let state: [u8; 2392] = [0; 2392]
+    if !load_verified_state(mut state) {
+        clear_cursor(mut tx)
+        return (CTAP2_ERR_OTHER, 0)
+    }
+
+    let slot_idx: u64 = tx.cursor_slots[tx.cursor_next.to_u64()].to_u64()
+    let (rc, written) = sign_assertion_slot(
+        mut state,
+        slot_idx,
+        tx.cursor_rp_hash,
+        tx.cursor_cdh,
+        tx.cursor_flags,
+        true,
+        1,
+        mut resp,
+    )
+    zero_bytes(mut state)
+
+    if rc == CTAP2_OK {
+        tx.cursor_next += 1
+        if tx.cursor_next >= tx.cursor_total {
+            clear_cursor(mut tx)
+        } else {
+            tx.cursor_start_ms = now_ms
+        }
+    } else {
+        clear_cursor(mut tx)
+    }
+    (rc, written)
 }
 
 /// Executes Reset after consuming a fresh transaction-bound `UserPresenceToken`.
 priv fn execute_reset(
+    mut tx: TxContext,
     move tok: UserPresenceToken,
     expected_tx_id: u32,
 ) -> (u8, u64) needs { CtapHal } {
     if !consume_up_token(move tok, expected_tx_id) {
         return (CTAP2_ERR_OTHER, 0)
     }
-    let state: [u8; 788] = [0; 788]
+    let state: [u8; 2392] = [0; 2392]
     let next_gen: u32 = 1
     if load_verified_state(mut state) {
         let cur_gen: u32 = read_le32(state, 6)
@@ -1077,6 +2345,8 @@ priv fn execute_reset(
     if !saved {
         return (CTAP2_ERR_OTHER, 0)
     }
+    clear_pin_session_all(mut tx)
+    clear_cursor(mut tx)
     (CTAP2_OK, 0)
 }
 
@@ -1086,15 +2356,17 @@ pub fn ctap2_begin(mut tx: TxContext, req: [u8]) -> u8 needs { CtapHal } {
     if tx.phase != PHASE_IDLE {
         return CTAP2_ERR_OPERATION_PENDING
     }
-    if req.len() == 0 {
-        return CTAP2_ERR_INVALID_LENGTH
-    }
-    if req.len() > MAX_MSG_SIZE {
+    if req.len() == 0 || req.len() > MAX_MSG_SIZE {
         return CTAP2_ERR_INVALID_LENGTH
     }
 
     let cmd: u8 = req[0]
     let payload: [u8] = req[1..req.len()]
+
+    // CTAP 2.0 §6.3: any command other than GetNextAssertion invalidates AssertCursor
+    if cmd != CMD_GET_NEXT_ASSERTION {
+        clear_cursor(mut tx)
+    }
 
     if cmd == CMD_GET_INFO {
         if payload.len() != 0 {
@@ -1103,6 +2375,42 @@ pub fn ctap2_begin(mut tx: TxContext, req: [u8]) -> u8 needs { CtapHal } {
         tx.tx_id = next_tx_id(tx.tx_id)
         tx.cmd = cmd
         tx.up_required = 0
+        tx.uv_mode = UV_MODE_NONE
+        tx.req_len = 1
+        tx.req[0] = cmd
+        tx.phase = PHASE_PENDING_PROCESSING
+        STEP_PENDING_PROCESSING
+    } else if cmd == CMD_CLIENT_PIN {
+        let parsed = parse_client_pin_request(payload)
+        if parsed is .Err(code) {
+            return code
+        }
+        tx.tx_id = next_tx_id(tx.tx_id)
+        tx.cmd = cmd
+        tx.up_required = 0
+        tx.uv_mode = UV_MODE_NONE
+        tx.req_len = req.len().to_u32()
+        copy_range(mut tx.req, 0, req, 0, req.len())
+        tx.phase = PHASE_PENDING_PROCESSING
+        STEP_PENDING_PROCESSING
+    } else if cmd == CMD_GET_NEXT_ASSERTION {
+        if payload.len() != 0 {
+            clear_cursor(mut tx)
+            return CTAP2_ERR_INVALID_LENGTH
+        }
+        if tx.cursor_active != 1 || tx.cursor_next >= tx.cursor_total {
+            clear_cursor(mut tx)
+            return CTAP2_ERR_NOT_ALLOWED
+        }
+        let now_ms: u32 = CtapHal.uptime_ms()
+        if elapsed_ms(now_ms, tx.cursor_start_ms) >= ASSERT_CURSOR_TIMEOUT_MS {
+            clear_cursor(mut tx)
+            return CTAP2_ERR_NOT_ALLOWED
+        }
+        tx.tx_id = next_tx_id(tx.tx_id)
+        tx.cmd = cmd
+        tx.up_required = 0
+        tx.uv_mode = UV_MODE_NONE
         tx.req_len = 1
         tx.req[0] = cmd
         tx.phase = PHASE_PENDING_PROCESSING
@@ -1114,18 +2422,40 @@ pub fn ctap2_begin(mut tx: TxContext, req: [u8]) -> u8 needs { CtapHal } {
         tx.tx_id = next_tx_id(tx.tx_id)
         tx.cmd = cmd
         tx.up_required = 1
+        tx.uv_mode = UV_MODE_NONE
         tx.req_len = 1
         tx.req[0] = cmd
         tx.phase = PHASE_PENDING_UP
         STEP_PENDING_UP
     } else if cmd == CMD_MAKE_CREDENTIAL {
         let parsed = parse_make_cred_request(payload)
-        if parsed is .Err(code) {
+        let .Ok(params) = parsed else {
+            let .Err(code) = parsed else { return CTAP2_ERR_OTHER }
             return code
         }
+        let state: [u8; 2392] = [0; 2392]
+        if !load_verified_state(mut state) {
+            return CTAP2_ERR_OTHER
+        }
+        let pin_set: bool = state[16] == 1
+        zero_bytes(mut state)
+
+        let uv_mode: u8 = UV_MODE_NONE
+        if params.has_pin_auth {
+            let vr = verify_pin_token_auth(mut tx, pin_set, payload, params.client_data_hash, params.pin_auth)
+            let .Ok(m) = vr else {
+                let .Err(code) = vr else { return CTAP2_ERR_OTHER }
+                return code
+            }
+            uv_mode = m
+        } else if pin_set {
+            return CTAP2_ERR_PIN_REQUIRED
+        }
+
         tx.tx_id = next_tx_id(tx.tx_id)
         tx.cmd = cmd
         tx.up_required = 1
+        tx.uv_mode = uv_mode
         tx.req_len = req.len().to_u32()
         copy_range(mut tx.req, 0, req, 0, req.len())
         tx.phase = PHASE_PENDING_UP
@@ -1136,43 +2466,62 @@ pub fn ctap2_begin(mut tx: TxContext, req: [u8]) -> u8 needs { CtapHal } {
             let .Err(code) = parsed else { return CTAP2_ERR_OTHER }
             return code
         }
-        if !params.has_allow_list {
-            return CTAP2_ERR_NO_CREDENTIALS
-        }
-        // Fail fast before requesting UP if no matching credential exists
-        let rp_id_hash: [u8; 32] = [0; 32]
-        let rp_slice = payload[params.rp_id.offset..params.rp_id.offset + params.rp_id.len]
-        if !CtapHal.sha256(rp_slice, mut rp_id_hash) {
-            return CTAP2_ERR_OTHER
-        }
-        let state: [u8; 788] = [0; 788]
+        let state: [u8; 2392] = [0; 2392]
         if !load_verified_state(mut state) {
             return CTAP2_ERR_OTHER
         }
-        let matched = find_matching_cred_in_list(
-            payload,
-            params.allow_list_start,
-            state,
-            rp_id_hash,
-        )
+        let pin_set: bool = state[16] == 1
+
+        let uv_mode: u8 = UV_MODE_NONE
+        if params.has_pin_auth {
+            let vr = verify_pin_token_auth(mut tx, pin_set, payload, params.client_data_hash, params.pin_auth)
+            let .Ok(m) = vr else {
+                zero_bytes(mut state)
+                let .Err(code) = vr else { return CTAP2_ERR_OTHER }
+                return code
+            }
+            uv_mode = m
+        }
+
+        // For silent preflight (up=false), check match immediately without touch.
+        // For up=true (unless empty-pinAuth probe), wait for touch first to prevent silent RP probing.
+        if !params.up && uv_mode != UV_MODE_EMPTY_PROBE {
+            let rp_id_hash: [u8; 32] = [0; 32]
+            let rp_slice = payload[params.rp_id.offset..params.rp_id.offset + params.rp_id.len]
+            if !CtapHal.sha256(rp_slice, mut rp_id_hash) {
+                zero_bytes(mut state)
+                return CTAP2_ERR_OTHER
+            }
+            let slots: [u8; 8] = [0; 8]
+            let matched: u64 = collect_assertion_matches(payload, params, state, rp_id_hash, mut slots)
+            zero_bytes(mut state)
+            if matched == 0 {
+                return CTAP2_ERR_NO_CREDENTIALS
+            }
+            tx.tx_id = next_tx_id(tx.tx_id)
+            tx.cmd = cmd
+            tx.up_required = 0
+            tx.uv_mode = uv_mode
+            tx.req_len = req.len().to_u32()
+            copy_range(mut tx.req, 0, req, 0, req.len())
+            tx.phase = PHASE_PENDING_PROCESSING
+            return STEP_PENDING_PROCESSING
+        }
         zero_bytes(mut state)
-        if matched is .None {
-            return CTAP2_ERR_NO_CREDENTIALS
+
+        if !params.up && uv_mode == UV_MODE_EMPTY_PROBE {
+            // Silent empty-pinAuth probe (no touch requested)
+            return if pin_set { CTAP2_ERR_PIN_INVALID } else { CTAP2_ERR_PIN_NOT_SET }
         }
 
         tx.tx_id = next_tx_id(tx.tx_id)
         tx.cmd = cmd
+        tx.up_required = 1
+        tx.uv_mode = uv_mode
         tx.req_len = req.len().to_u32()
         copy_range(mut tx.req, 0, req, 0, req.len())
-        if params.up {
-            tx.up_required = 1
-            tx.phase = PHASE_PENDING_UP
-            STEP_PENDING_UP
-        } else {
-            tx.up_required = 0
-            tx.phase = PHASE_PENDING_PROCESSING
-            STEP_PENDING_PROCESSING
-        }
+        tx.phase = PHASE_PENDING_UP
+        STEP_PENDING_UP
     } else {
         CTAP2_ERR_INVALID_COMMAND
     }
@@ -1187,26 +2536,38 @@ pub fn ctap2_poll(mut tx: TxContext, up_event: u8, mut resp: [u8]) -> (u8, u64) 
     }
     let cmd: u8 = tx.cmd
     let tx_id: u32 = tx.tx_id
+    let uv_mode: u8 = tx.uv_mode
     let req_len: u64 = tx.req_len.to_u64()
     if req_len == 0 || req_len > MAX_MSG_SIZE {
-        clear_tx(mut tx)
+        clear_tx_active(mut tx)
         return (CTAP2_ERR_OTHER, 0)
     }
     let payload: [u8] = tx.req[1..req_len]
 
     if tx.phase == PHASE_PENDING_PROCESSING {
         let result: (u8, u64) = if cmd == CMD_GET_INFO {
-            let r = encode_get_info(mut resp)
-            match r {
-                .Ok(n) => (CTAP2_OK, n)
-                .Err(code) => (code, 0)
+            let state: [u8; 2392] = [0; 2392]
+            if !load_verified_state(mut state) {
+                (CTAP2_ERR_OTHER, 0)
+            } else {
+                let pin_set: bool = state[16] == 1
+                zero_bytes(mut state)
+                match encode_get_info_with_pin(pin_set, mut resp) {
+                    .Ok(n) => (CTAP2_OK, n)
+                    .Err(code) => (code, 0)
+                }
             }
+        } else if cmd == CMD_CLIENT_PIN {
+            execute_client_pin(mut tx, payload, mut resp)
+        } else if cmd == CMD_GET_NEXT_ASSERTION {
+            execute_get_next_assertion(mut tx, mut resp)
         } else if cmd == CMD_GET_ASSERTION && tx.up_required == 0 {
-            execute_get_assertion_silent(payload, mut resp)
+            let uv_tok = mint_uv_token(tx_id, tx.tx_id, uv_mode)
+            execute_get_assertion_silent(mut tx, move uv_tok, tx_id, payload, mut resp)
         } else {
             (CTAP2_ERR_OTHER, 0)
         }
-        clear_tx(mut tx)
+        clear_tx_active(mut tx)
         return result
     }
 
@@ -1221,45 +2582,78 @@ pub fn ctap2_poll(mut tx: TxContext, up_event: u8, mut resp: [u8]) -> (u8, u64) 
         return (STEP_PENDING_UP, 0)
     }
     if effective_up == UP_TIMEOUT {
-        clear_tx(mut tx)
+        clear_tx_active(mut tx)
         return (CTAP2_ERR_USER_ACTION_TIMEOUT, 0)
     }
     if effective_up == UP_CANCEL {
-        clear_tx(mut tx)
+        clear_tx_active(mut tx)
         return (CTAP2_ERR_KEEPALIVE_CANCEL, 0)
     }
     if effective_up != UP_TOUCH {
-        clear_tx(mut tx)
+        clear_tx_active(mut tx)
         return (CTAP2_ERR_OTHER, 0)
     }
 
     let tok_opt = mint_up_token(tx_id, tx.tx_id, effective_up)
     let .Some(tok) = tok_opt else {
-        clear_tx(mut tx)
+        clear_tx_active(mut tx)
         return (CTAP2_ERR_OTHER, 0)
     }
 
+    // Empty pinAuth touch probe (CTAP 2.0 §6.1 / §6.2): consume touch, never sign, never decrement retries
+    if uv_mode == UV_MODE_EMPTY_PROBE && (cmd == CMD_MAKE_CREDENTIAL || cmd == CMD_GET_ASSERTION) {
+        let _ = consume_up_token(move tok, tx_id)
+        let state: [u8; 2392] = [0; 2392]
+        let rc_probe: u8 = if !load_verified_state(mut state) {
+            CTAP2_ERR_OTHER
+        } else {
+            let pin_set: bool = state[16] == 1
+            zero_bytes(mut state)
+            if pin_set { CTAP2_ERR_PIN_INVALID } else { CTAP2_ERR_PIN_NOT_SET }
+        }
+        clear_tx_active(mut tx)
+        return (rc_probe, 0)
+    }
+
+    let uv_tok = mint_uv_token(tx_id, tx.tx_id, uv_mode)
     let result: (u8, u64) = if cmd == CMD_MAKE_CREDENTIAL {
-        execute_make_credential(move tok, tx_id, payload, mut resp)
+        execute_make_credential(move tok, move uv_tok, tx_id, payload, mut resp)
     } else if cmd == CMD_GET_ASSERTION {
-        execute_get_assertion_with_up(move tok, tx_id, payload, mut resp)
+        execute_get_assertion_with_up(mut tx, move tok, move uv_tok, tx_id, payload, mut resp)
     } else if cmd == CMD_RESET {
-        execute_reset(move tok, tx_id)
+        match uv_tok {
+            .Some(ut) => { let _ = consume_uv_token(move ut, tx_id) }
+            .None => {}
+        }
+        execute_reset(mut tx, move tok, tx_id)
     } else {
         let _ = consume_up_token(move tok, tx_id)
+        match uv_tok {
+            .Some(ut) => { let _ = consume_uv_token(move ut, tx_id) }
+            .None => {}
+        }
         (CTAP2_ERR_INVALID_COMMAND, 0)
     }
-    clear_tx(mut tx)
+    clear_tx_active(mut tx)
     result
 }
 
-/// Cancels any active transaction; subsequent `poll` returns `CTAP2_ERR_NO_OPERATIONS`.
+/// Cancels any active transaction and clears AssertCursor without clearing PinSession.
 pub fn ctap2_cancel(mut tx: TxContext) {
-    clear_tx(mut tx)
+    clear_tx_active(mut tx)
+    clear_cursor(mut tx)
+}
+
+/// Handles USB bus reset / unmount: cancels tx, clears AssertCursor, and invalidates active
+/// pin_token, while PRESERVING consecutive PIN failure lockouts (USB reset != power cycle).
+pub fn ctap2_usb_reset(mut tx: TxContext) {
+    clear_tx_active(mut tx)
+    clear_cursor(mut tx)
+    invalidate_pin_token(mut tx)
 }
 
 // ---------------------------------------------------------------------------
-// C ABI exports matching docs/architecture.md §2.2
+// C ABI exports
 // ---------------------------------------------------------------------------
 
 @export("blood_ctap2_tx_size")
@@ -1269,13 +2663,13 @@ pub fn export_ctap2_tx_size() -> u32 {
 
 @export("blood_ctap2_begin")
 pub fn export_ctap2_begin(req: [u8]) -> u8 needs { CtapHalExtern, CtapTxStore } {
-    let wire: [u8; 1035] = [0; 1035]
+    let wire: [u8; 1248] = [0; 1248]
     if CtapTxStore.load_tx(mut wire, TX_WIRE_BYTES.to_u32()) != 0 {
         return CTAP2_ERR_OTHER
     }
     let tx: TxContext = TxContext.new()
     if !deserialize_tx(wire, mut tx) {
-        clear_tx(mut tx)
+        clear_tx_active(mut tx)
     }
     let rc: u8 = provide { CtapHal.Extern } {
         ctap2_begin(mut tx, req)
@@ -1293,7 +2687,7 @@ pub fn export_ctap2_poll(up_event: u8, mut resp: [u8], mut resp_len_out: [u8]) -
         return CTAP2_ERR_INVALID_LENGTH
     }
     write_le32(mut resp_len_out, 0, 0)
-    let wire: [u8; 1035] = [0; 1035]
+    let wire: [u8; 1248] = [0; 1248]
     if CtapTxStore.load_tx(mut wire, TX_WIRE_BYTES.to_u32()) != 0 {
         return CTAP2_ERR_OTHER
     }
@@ -1319,12 +2713,24 @@ pub fn export_ctap2_poll(up_event: u8, mut resp: [u8], mut resp_len_out: [u8]) -
 
 @export("blood_ctap2_cancel")
 pub fn export_ctap2_cancel() needs { CtapTxStore } {
-    let wire: [u8; 1035] = [0; 1035]
+    let wire: [u8; 1248] = [0; 1248]
     let tx: TxContext = TxContext.new()
     if CtapTxStore.load_tx(mut wire, TX_WIRE_BYTES.to_u32()) == 0 {
         let _ = deserialize_tx(wire, mut tx)
     }
     ctap2_cancel(mut tx)
+    serialize_tx(tx, mut wire)
+    let _ = CtapTxStore.save_tx(wire, TX_WIRE_BYTES.to_u32())
+}
+
+@export("blood_ctap2_usb_reset")
+pub fn export_ctap2_usb_reset() needs { CtapTxStore } {
+    let wire: [u8; 1248] = [0; 1248]
+    let tx: TxContext = TxContext.new()
+    if CtapTxStore.load_tx(mut wire, TX_WIRE_BYTES.to_u32()) == 0 {
+        let _ = deserialize_tx(wire, mut tx)
+    }
+    ctap2_usb_reset(mut tx)
     serialize_tx(tx, mut wire)
     let _ = CtapTxStore.save_tx(wire, TX_WIRE_BYTES.to_u32())
 }
@@ -1339,6 +2745,7 @@ pub fn main() -> u8 {
         let resp_len: [u8; 4] = [0; 4]
         let rc2: u8 = export_ctap2_poll(UP_PENDING, mut resp, mut resp_len)
         export_ctap2_cancel()
+        export_ctap2_usb_reset()
         ((sz & 0xFF).to_u8() ^ rc1 ^ rc2)
     }
 }

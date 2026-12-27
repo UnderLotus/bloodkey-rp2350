@@ -10,9 +10,9 @@
 
 ## 範圍與限制
 
-- **已支援**：`FIDO_2_0`、`ES256`（P-256）、非 discoverable 有狀態憑證（A/B QSPI Flash 最多存 8 筆）、`packed` self-attestation（`fmt="packed"`、`attStmt={"alg": -7, "sig": ...}`）、`GetInfo`、`MakeCredential`、`GetAssertion`、`Reset`（上電 10 秒內有效）、`CTAPHID`（`INIT`、`PING`、`CBOR`、`CANCEL`、`KEEPALIVE`、`ERROR`）。
-- **未實作**：`ClientPIN`、`UV`、discoverable 憑證（`rk`）、`U2F`、斷電撕裂實機測試。
-- **分工邊界**：密碼學原語由 C 端 `mbedTLS`（ECDSA P-256、SHA-256、硬體播種 `CTR_DRBG`）負責；Blood 負責 CTAP2 canonical CBOR 編解碼、交易狀態機與編譯期 `linear UserPresenceToken`。
+- **已支援**：`FIDO_2_0`、`ES256`（P-256）、`ClientPIN` Protocol 1（`getRetries`、`getKeyAgreement`、`setPIN`、`changePIN`、`getPinToken`、連錯 3 次 `PIN_AUTH_BLOCKED` / 累計 8 次 `PIN_BLOCKED`、先寫 Flash 扣次再比對）、Discoverable Passkey（`rk: true`，A/B QSPI Flash 最多存 8 筆並支援 `BKY1 -> BKY2` 自動遷移）、`packed` self-attestation（`fmt="packed"`）、`GetInfo`、`MakeCredential`、`GetAssertion`、`GetNextAssertion`（30 秒游標＋CID 綁定）、`Reset`（上電 10 秒內有效）、`CTAPHID`（`INIT`、`PING`、`CBOR`、`CANCEL`、`KEEPALIVE`、`ERROR`）。
+- **未實作**：CTAP 2.1 擴充（`credProtect`、`credentialManagement`、`largeBlobs`）、ClientPIN Protocol 2、`U2F`、斷電撕裂實機測試。
+- **分工邊界**：密碼學原語由 C 端 `mbedTLS`（ECDSA P-256、ECDH P-256、AES-256-CBC、零 heap RFC 2104 HMAC-SHA-256、SHA-256、硬體播種 `CTR_DRBG`）負責；Blood 負責 CTAP2 canonical CBOR、`ClientPIN` 與 Passkey 狀態機，以及編譯期 `linear UserPresenceToken` / `UserVerificationToken`。
 
 ## 架構
 
@@ -26,6 +26,7 @@
 |    ITF 2:   pico_usb_reset           - linear UserPresenceToken       |
 |    ITF 3:   FIDO2 HID (0xF1D0/0x01)  - @budget(max_heap_allocs: 0)    |
 |  - mbedTLS P-256 / SHA-256 / DRBG    - wasm32 IR -> LLVM 23 RV32IMAC  |
+|    + ECDH / AES-256-CBC / HMAC       - ClientPIN v1 + Passkeys (rk)   |
 |  - QSPI Flash A/B [0x3FE000,0x400000)  (不連 host runtime)            |
 |  - SRAM BOOTSEL 偵測 + PIO WS2812                                     |
 +-----------------------------------------------------------------------+
@@ -35,12 +36,13 @@
 
 | 項目 | 結果 |
 | :--- | :--- |
-| Blood CTAP2 靜態函式庫（`libblood_ctap.a`） | `25,888 B` `.text`、`0 B` `.data`、`0 B` `.bss` |
-| 完整韌體 ELF（`bloodkey_fido.elf`） | `125.8 KB` `.text`、`14.8 KB` `.bss`、`0` 個 OTP 寫入/鎖定符號 |
-| 主機端 Blood 單元測試（`blood test`） | `8/8` 通過（含 `@budget(max_heap_allocs: 0)`） |
-| 實機 FIDO2 測試套件（`verify_fido_hw.py`） | `10/10` 通過（含 `picotool reboot -f`、`packed` self-attestation 與 assertion ES256 DER 驗簽、Reset 抹除舊槽） |
+| Blood CTAP2 靜態函式庫（`libblood_ctap.a`） | `51,206 B` `.text`、`0 B` `.data`、`0 B` `.bss` |
+| 完整韌體 ELF（`bloodkey_fido.elf`） | `153.3 KB` `.text`、`15.0 KB` `.bss`、`0` 個 OTP 寫入/鎖定符號、`3,934 KiB` Flash 剩餘空間 |
+| 主機端 Blood 單元測試（`blood test`） | `13/13` 通過（含 `@budget(max_heap_allocs: 0)` 與 `BKY1 -> BKY2` 遷移） |
+| Blood `pkg/verify` 狀態機模型驗證 | `Spec.explore` + `Spec.liveness`：`Proof.Proved`（`278` 狀態、`1,456` 轉換邊、深度 `15`）；`Spec.conform` 直測實作程式碼：`Proof.Proved`（`98` 狀態、`363` 邊） |
+| 實機 FIDO2 / Passkey 測試套件（`verify_fido_hw.py`） | `14/14` 通過（含 `ClientPIN` v1、連錯 3 次鎖定＋重開解鎖、2 筆 Passkey、`GetNextAssertion`、UV=0 隱私過濾、ES256 DER 驗簽與 Reset 抹除舊槽） |
 | 瀏覽器實測（`webauthn.io`） | 實體按壓 `BOOT` 鍵註冊與登入通過 |
-| OpenSSH 硬體金鑰（`ecdsa-sk`） | `ssh-keygen -t ecdsa-sk` 註冊、`-Y sign`/`verify`（`git` namespace）與 `git commit -S` 實體按壓 `BOOT` 通過 |
+| OpenSSH 硬體金鑰（`ecdsa-sk`） | `ssh-keygen -t ecdsa-sk` 註冊、`-Y sign`/`verify`（`git` namespace）、`git commit -S`（GitHub `Verified`）與實機 `BKY1 -> BKY2` 遷移通過 |
 
 ## 建置環境（macOS Apple Silicon）
 
@@ -78,14 +80,9 @@ picotool load -f -v -x build/fw_fido_blood/bloodkey_fido.uf2
 uv run --with fido2 --with cryptography python3 tools/test_physical_touch.py
 ```
 
-### 2. 瀏覽器實測（`https://webauthn.io`）
+### 2. 瀏覽器 Passkey 實測（`https://webauthn.io`）
 
-展開 **Advanced Settings** 設定：
-- Attachment：`Cross-Platform`
-- Discoverable Credential：`Discouraged`
-- User Verification：`Discouraged`
-
-點擊 **Register** 或 **Authenticate**，看到板子閃藍燈時輕按一下 `BOOT` 鍵即可。
+維持預設設定即可（原生支援 Discoverable Passkey 與 `ClientPIN` Protocol 1）。點擊 **Register** → 選擇 **Security Key**，照 macOS / 瀏覽器提示設定或輸入 PIN，看到板子閃藍燈時輕按一下 `BOOT` 鍵；接著點擊 **Authenticate** 即可用剛存入的 Passkey 登入。
 
 ### 3. OpenSSH `ecdsa-sk` 與 Git Commit 簽章
 

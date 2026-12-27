@@ -33,7 +33,7 @@ python3 "$ROOT_DIR/toolchain/retarget_rv32.py" \
     --blood "$BLOOD_BIN" \
     --blood-dir "$ROOT_DIR/blood_core_ctap" \
     --entry bloodkey_ctap.main \
-    --exports blood_ctap2_tx_size blood_ctap2_begin blood_ctap2_poll_raw blood_ctap2_cancel \
+    --exports blood_ctap2_tx_size blood_ctap2_begin blood_ctap2_poll_raw blood_ctap2_cancel blood_ctap2_usb_reset \
     --llvm-bin "$LLVM_BIN" \
     --ar "$RISCV_BIN/riscv32-pico-elf-ar" \
     --work-dir "$ROOT_DIR/build/blood_ctap_rv32" \
@@ -103,6 +103,10 @@ required = {
     "blood_ctap2_poll_raw",
     "blood_ctap2_poll",
     "blood_ctap2_cancel",
+    "blood_ctap2_usb_reset",
+    "bky_hal_p256_ecdh",
+    "bky_hal_aes256_cbc",
+    "bky_hal_hmac_sha256",
     "bky_hal_flash_load",
     "bky_hal_flash_store",
     "bky_hal_flash_reset_store",

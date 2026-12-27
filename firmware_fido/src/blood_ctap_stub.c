@@ -106,3 +106,7 @@ uint8_t blood_ctap2_poll(uint8_t up_event, uint8_t *resp, size_t resp_cap, uint3
 void blood_ctap2_cancel(void) {
     s_state = STUB_IDLE;
 }
+
+void blood_ctap2_usb_reset(void) {
+    s_state = STUB_IDLE;
+}

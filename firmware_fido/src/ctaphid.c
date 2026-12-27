@@ -34,6 +34,7 @@ static uint8_t s_rx_count = 0u;
 
 /* Monotonic CID allocator (skips 0 and 0xFFFFFFFF). */
 static uint32_t s_next_cid = 1u;
+static uint32_t s_cursor_cid = 0u;
 
 /* Multi-packet RX assembly state. */
 static struct {
@@ -127,6 +128,7 @@ static void queue_error(uint32_t cid, uint8_t err_code) {
 }
 
 static void abort_txn(void) {
+    s_cursor_cid = 0u;
     if (s_txn.active) {
         blood_ctap2_cancel();
         if (s_txn.up_armed) {
@@ -158,6 +160,12 @@ static void finish_txn_with_status(uint8_t status, const uint8_t *cbor, uint32_t
     }
 
     uint32_t cid = s_txn.cid;
+    uint8_t finished_cmd = (s_txn.req_len > 0u) ? s_txn.req_buf[0] : 0u;
+    if (status == BLOOD_CTAP2_OK && finished_cmd == 0x02u) {
+        s_cursor_cid = cid;
+    } else if (status != BLOOD_CTAP2_OK || finished_cmd != 0x08u) {
+        s_cursor_cid = 0u;
+    }
     s_txn.active = 0u;
     s_txn.pending_code = 0u;
     s_keepalive.pending = 0u;
@@ -251,6 +259,16 @@ static void dispatch_message(uint32_t cid, uint8_t cmd, const uint8_t *payload, 
         if (s_txn.req_buf[0] == 0x07u && to_ms_since_boot(get_absolute_time()) > 10000u) {
             finish_txn_with_status(BLOOD_CTAP2_ERR_NOT_ALLOWED, NULL, 0u);
             break;
+        }
+
+        /* CTAP 2.0 §6.3: GetNextAssertion (0x08) must arrive on the same CID as GetAssertion. */
+        if (s_txn.req_buf[0] == 0x08u) {
+            if (s_cursor_cid == 0u || cid != s_cursor_cid) {
+                finish_txn_with_status(BLOOD_CTAP2_ERR_NOT_ALLOWED, NULL, 0u);
+                break;
+            }
+        } else {
+            s_cursor_cid = 0u;
         }
 
         uint8_t rc = blood_ctap2_begin(s_txn.req_buf, s_txn.req_len);
@@ -447,11 +465,12 @@ void ctaphid_init(void) {
     s_rx_tail = 0u;
     s_rx_count = 0u;
     s_next_cid = 1u;
+    s_cursor_cid = 0u;
 }
 
 void ctaphid_on_usb_reset(void) {
-    /* Must run on main loop (never from IRQ): cancel Blood + presence before wiping transport state. */
-    blood_ctap2_cancel();
+    /* Must run on main loop (never from IRQ): cancel tx + clear cursor/token without clearing PIN lockout. */
+    blood_ctap2_usb_reset();
     hal_presence_cancel();
     ctaphid_init();
     hal_led_set_state(HAL_LED_IDLE);

@@ -1,0 +1,1145 @@
+namespace bloodkey_ctap
+
+// ---------------------------------------------------------------------------
+// Phase 4: ClientPIN v1, Discoverable Passkeys (rk), GetNextAssertion,
+// BKY1 -> BKY2 migration, and Blood pkg/verify Model Checking Proofs
+// ---------------------------------------------------------------------------
+
+priv fn mock_cbor_peer_ka(mut e: Encoder, mut buf: [u8], peer_x: [u8], peer_y: [u8]) fails { CborError } {
+    write_map_header(mut e, mut buf, 5)?
+    write_uint(mut e, mut buf, 1)?
+    write_uint(mut e, mut buf, COSE_KTY_EC2)?
+    write_uint(mut e, mut buf, 3)?
+    write_i64(mut e, mut buf, COSE_ALG_ECDH_ES_HKDF_256)?
+    write_i64(mut e, mut buf, -1)?
+    write_uint(mut e, mut buf, COSE_CRV_P256)?
+    write_i64(mut e, mut buf, -2)?
+    write_bstr(mut e, mut buf, peer_x)?
+    write_i64(mut e, mut buf, -3)?
+    write_bstr(mut e, mut buf, peer_y)?
+}
+
+priv fn run_client_pin_sub(mut tx: TxContext, sub: u64, mut resp: [u8]) -> (u8, u64) needs { CtapHal } {
+    let req: [u8; 64] = [0; 64]
+    req[0] = CMD_CLIENT_PIN
+    let cbor: [u8; 63] = [0; 63]
+    let e: Encoder = Encoder.new(cbor)
+    let _ = try {
+        write_map_header(mut e, mut cbor, 2)?
+        write_uint(mut e, mut cbor, 1)?
+        write_uint(mut e, mut cbor, PIN_PROTOCOL_V1)?
+        write_uint(mut e, mut cbor, 2)?
+        write_uint(mut e, mut cbor, sub)?
+    }
+    copy_range(mut req, 1, cbor, 0, e.written())
+    let rc_b: u8 = ctap2_begin(mut tx, req[0..1 + e.written()])
+    if rc_b != STEP_PENDING_PROCESSING {
+        return (rc_b, 0)
+    }
+    ctap2_poll(mut tx, UP_PENDING, mut resp)
+}
+
+priv fn compute_mock_shared(tx: TxContext, peer_x: [u8], peer_y: [u8], mut out32: [u8]) needs { CtapHal } {
+    let peer64: [u8; 64] = [0; 64]
+    copy_range(mut peer64, 0, peer_x, 0, 32)
+    copy_range(mut peer64, 32, peer_y, 0, 32)
+    let _ = CtapHal.ecdh_p256(tx.ka_priv, peer64, mut out32)
+}
+
+priv fn run_set_pin(mut tx: TxContext, pin: [u8], peer_x: [u8], peer_y: [u8], mut resp: [u8]) -> (u8, u64) needs { CtapHal } {
+    let _ = run_client_pin_sub(mut tx, PIN_SUB_GET_KEY_AGREEMENT, mut resp)
+    let shared: [u8; 32] = [0; 32]
+    compute_mock_shared(tx, peer_x, peer_y, mut shared)
+
+    let plain: [u8; 64] = [0; 64]
+    copy_range(mut plain, 0, pin, 0, pin.len())
+    let enc: [u8; 64] = [0; 64]
+    let _ = CtapHal.aes256_cbc_crypt(shared, true, plain, mut enc)
+    let mac: [u8; 32] = [0; 32]
+    let _ = CtapHal.hmac_sha256(shared, enc, mut mac)
+
+    let req: [u8; 256] = [0; 256]
+    req[0] = CMD_CLIENT_PIN
+    let cbor: [u8; 255] = [0; 255]
+    let e: Encoder = Encoder.new(cbor)
+    let _ = try {
+        write_map_header(mut e, mut cbor, 5)?
+        write_uint(mut e, mut cbor, 1)?
+        write_uint(mut e, mut cbor, PIN_PROTOCOL_V1)?
+        write_uint(mut e, mut cbor, 2)?
+        write_uint(mut e, mut cbor, PIN_SUB_SET_PIN)?
+        write_uint(mut e, mut cbor, 3)?
+        mock_cbor_peer_ka(mut e, mut cbor, peer_x, peer_y)?
+        write_uint(mut e, mut cbor, 4)?
+        write_bstr(mut e, mut cbor, mac[0..16])?
+        write_uint(mut e, mut cbor, 5)?
+        write_bstr(mut e, mut cbor, enc)?
+    }
+    copy_range(mut req, 1, cbor, 0, e.written())
+    let rc_b: u8 = ctap2_begin(mut tx, req[0..1 + e.written()])
+    if rc_b != STEP_PENDING_PROCESSING { return (rc_b, 0) }
+    ctap2_poll(mut tx, UP_PENDING, mut resp)
+}
+
+priv fn run_get_pin_token(
+    mut tx: TxContext,
+    pin: [u8],
+    peer_x: [u8],
+    peer_y: [u8],
+    mut token_out32: [u8],
+) -> u8 needs { CtapHal } {
+    let resp: [u8; 256] = [0; 256]
+    let _ = run_client_pin_sub(mut tx, PIN_SUB_GET_KEY_AGREEMENT, mut resp)
+    let shared: [u8; 32] = [0; 32]
+    compute_mock_shared(tx, peer_x, peer_y, mut shared)
+
+    let h: [u8; 32] = [0; 32]
+    let _ = CtapHal.sha256(pin, mut h)
+    let enc_h: [u8; 16] = [0; 16]
+    let _ = CtapHal.aes256_cbc_crypt(shared, true, h[0..16], mut enc_h)
+
+    let req: [u8; 256] = [0; 256]
+    req[0] = CMD_CLIENT_PIN
+    let cbor: [u8; 255] = [0; 255]
+    let e: Encoder = Encoder.new(cbor)
+    let _ = try {
+        write_map_header(mut e, mut cbor, 4)?
+        write_uint(mut e, mut cbor, 1)?
+        write_uint(mut e, mut cbor, PIN_PROTOCOL_V1)?
+        write_uint(mut e, mut cbor, 2)?
+        write_uint(mut e, mut cbor, PIN_SUB_GET_PIN_TOKEN)?
+        write_uint(mut e, mut cbor, 3)?
+        mock_cbor_peer_ka(mut e, mut cbor, peer_x, peer_y)?
+        write_uint(mut e, mut cbor, 6)?
+        write_bstr(mut e, mut cbor, enc_h)?
+    }
+    copy_range(mut req, 1, cbor, 0, e.written())
+    let rc_b: u8 = ctap2_begin(mut tx, req[0..1 + e.written()])
+    if rc_b != STEP_PENDING_PROCESSING { return rc_b }
+    let (rc, n) = ctap2_poll(mut tx, UP_PENDING, mut resp)
+    if rc != CTAP2_OK { return rc }
+    let d: Decoder = Decoder.new()
+    let _ = try {
+        let _ = read_map_len(mut d, resp[0..n])?
+        let _ = read_uint(mut d, resp[0..n])?
+        let enc_sp = read_bstr_span(mut d, resp[0..n])?
+        let _ = CtapHal.aes256_cbc_crypt(shared, false, resp[enc_sp.offset..enc_sp.offset + enc_sp.len], mut token_out32)
+    }
+    CTAP2_OK
+}
+
+priv fn run_change_pin(
+    mut tx: TxContext,
+    old_pin: [u8],
+    new_pin: [u8],
+    peer_x: [u8],
+    peer_y: [u8],
+) -> u8 needs { CtapHal } {
+    let resp: [u8; 256] = [0; 256]
+    let _ = run_client_pin_sub(mut tx, PIN_SUB_GET_KEY_AGREEMENT, mut resp)
+    let shared: [u8; 32] = [0; 32]
+    compute_mock_shared(tx, peer_x, peer_y, mut shared)
+
+    let h: [u8; 32] = [0; 32]
+    let _ = CtapHal.sha256(old_pin, mut h)
+    let enc_h: [u8; 16] = [0; 16]
+    let _ = CtapHal.aes256_cbc_crypt(shared, true, h[0..16], mut enc_h)
+
+    let plain_new: [u8; 64] = [0; 64]
+    copy_range(mut plain_new, 0, new_pin, 0, new_pin.len())
+    let enc_new: [u8; 64] = [0; 64]
+    let _ = CtapHal.aes256_cbc_crypt(shared, true, plain_new, mut enc_new)
+
+    let mac_in: [u8; 80] = [0; 80]
+    copy_range(mut mac_in, 0, enc_new, 0, 64)
+    copy_range(mut mac_in, 64, enc_h, 0, 16)
+    let mac: [u8; 32] = [0; 32]
+    let _ = CtapHal.hmac_sha256(shared, mac_in, mut mac)
+
+    let req: [u8; 300] = [0; 300]
+    req[0] = CMD_CLIENT_PIN
+    let cbor: [u8; 299] = [0; 299]
+    let e: Encoder = Encoder.new(cbor)
+    let _ = try {
+        write_map_header(mut e, mut cbor, 6)?
+        write_uint(mut e, mut cbor, 1)?
+        write_uint(mut e, mut cbor, PIN_PROTOCOL_V1)?
+        write_uint(mut e, mut cbor, 2)?
+        write_uint(mut e, mut cbor, PIN_SUB_CHANGE_PIN)?
+        write_uint(mut e, mut cbor, 3)?
+        mock_cbor_peer_ka(mut e, mut cbor, peer_x, peer_y)?
+        write_uint(mut e, mut cbor, 4)?
+        write_bstr(mut e, mut cbor, mac[0..16])?
+        write_uint(mut e, mut cbor, 5)?
+        write_bstr(mut e, mut cbor, enc_new)?
+        write_uint(mut e, mut cbor, 6)?
+        write_bstr(mut e, mut cbor, enc_h)?
+    }
+    copy_range(mut req, 1, cbor, 0, e.written())
+    let rc_b: u8 = ctap2_begin(mut tx, req[0..1 + e.written()])
+    if rc_b != STEP_PENDING_PROCESSING { return rc_b }
+    let (rc, _) = ctap2_poll(mut tx, UP_PENDING, mut resp)
+    rc
+}
+
+priv fn build_rk_mc_with_pin(
+    rp_id: [u8],
+    user_id: [u8],
+    user_name: [u8],
+    user_disp: [u8],
+    cdh: [u8],
+    rk: bool,
+    has_pin_auth: bool,
+    pin_auth: [u8],
+    mut out: [u8],
+) -> u64 {
+    let cbor: [u8; 511] = [0; 511]
+    let e: Encoder = Encoder.new(cbor)
+    let fields: u64 = 5 + (if has_pin_auth { 2 } else { 0 })
+    let _ = try {
+        write_map_header(mut e, mut cbor, fields)?
+        write_uint(mut e, mut cbor, 1)?
+        write_bstr(mut e, mut cbor, cdh)?
+        write_uint(mut e, mut cbor, 2)?
+        write_map_header(mut e, mut cbor, 1)?
+        write_tstr(mut e, mut cbor, b"id")?
+        write_tstr(mut e, mut cbor, rp_id)?
+        write_uint(mut e, mut cbor, 3)?
+        write_map_header(mut e, mut cbor, 3)?
+        write_tstr(mut e, mut cbor, b"id")?
+        write_bstr(mut e, mut cbor, user_id)?
+        write_tstr(mut e, mut cbor, b"name")?
+        write_tstr(mut e, mut cbor, user_name)?
+        write_tstr(mut e, mut cbor, b"displayName")?
+        write_tstr(mut e, mut cbor, user_disp)?
+        write_uint(mut e, mut cbor, 4)?
+        write_array_header(mut e, mut cbor, 1)?
+        write_map_header(mut e, mut cbor, 2)?
+        write_tstr(mut e, mut cbor, b"alg")?
+        write_i64(mut e, mut cbor, -7)?
+        write_tstr(mut e, mut cbor, b"type")?
+        write_tstr(mut e, mut cbor, b"public-key")?
+        write_uint(mut e, mut cbor, 7)?
+        write_map_header(mut e, mut cbor, 1)?
+        write_tstr(mut e, mut cbor, b"rk")?
+        write_bool(mut e, mut cbor, rk)?
+        if has_pin_auth {
+            write_uint(mut e, mut cbor, 8)?
+            write_bstr(mut e, mut cbor, pin_auth)?
+            write_uint(mut e, mut cbor, 9)?
+            write_uint(mut e, mut cbor, PIN_PROTOCOL_V1)?
+        }
+    }
+    out[0] = CMD_MAKE_CREDENTIAL
+    copy_range(mut out, 1, cbor, 0, e.written())
+    1 + e.written()
+}
+
+priv fn build_rk_ga_with_pin(
+    rp_id: [u8],
+    cdh: [u8],
+    has_pin_auth: bool,
+    pin_auth: [u8],
+    mut out: [u8],
+) -> u64 {
+    let cbor: [u8; 255] = [0; 255]
+    let e: Encoder = Encoder.new(cbor)
+    let fields: u64 = 2 + (if has_pin_auth { 2 } else { 0 })
+    let _ = try {
+        write_map_header(mut e, mut cbor, fields)?
+        write_uint(mut e, mut cbor, 1)?
+        write_tstr(mut e, mut cbor, rp_id)?
+        write_uint(mut e, mut cbor, 2)?
+        write_bstr(mut e, mut cbor, cdh)?
+        if has_pin_auth {
+            write_uint(mut e, mut cbor, 6)?
+            write_bstr(mut e, mut cbor, pin_auth)?
+            write_uint(mut e, mut cbor, 7)?
+            write_uint(mut e, mut cbor, PIN_PROTOCOL_V1)?
+        }
+    }
+    out[0] = CMD_GET_ASSERTION
+    copy_range(mut out, 1, cbor, 0, e.written())
+    1 + e.written()
+}
+
+test "ClientPIN v1 lifecycle, lockouts (3x auth / 8x blocked), USB reset, and policy" {
+    let ms = Shared.new_mutex(MockHalState.new())
+    defer Shared.release_mutex(move ms)
+    let h = ms.share()
+    provide { CtapHal.Mock(move h) } {
+        let tx: TxContext = TxContext.new()
+        let resp: [u8; 512] = [0; 512]
+        let px: [u8; 32] = [0x12; 32]
+        let py: [u8; 32] = [0x34; 32]
+        let tok: [u8; 32] = [0; 32]
+
+        // getRetries works before PIN is set (returns 8)
+        let (rc_r0, n_r0) = run_client_pin_sub(mut tx, PIN_SUB_GET_RETRIES, mut resp)
+        assert rc_r0 == CTAP2_OK && n_r0 > 0
+        let dr0: Decoder = Decoder.new()
+        assert (try read_map_len(mut dr0, resp[0..n_r0])).ok() == .Some(1)
+        assert (try read_uint(mut dr0, resp[0..n_r0])).ok() == .Some(3)
+        assert (try read_uint(mut dr0, resp[0..n_r0])).ok() == .Some(8)
+
+        // getPinToken & changePIN before PIN is set -> 0x35 (PIN_NOT_SET)
+        assert run_get_pin_token(mut tx, b"1234", px, py, mut tok) == CTAP2_ERR_PIN_NOT_SET
+        assert run_change_pin(mut tx, b"1234", b"5678", px, py) == CTAP2_ERR_PIN_NOT_SET
+
+        // Short PIN (<4) -> 0x37 (PIN_POLICY_VIOLATION)
+        let (rc_short, _) = run_set_pin(mut tx, b"123", px, py, mut resp)
+        assert rc_short == CTAP2_ERR_PIN_POLICY_VIOLATION
+
+        // Set PIN "1234" -> OK; duplicate setPIN -> 0x33 (PIN_AUTH_INVALID)
+        let (rc_sp, _) = run_set_pin(mut tx, b"1234", px, py, mut resp)
+        assert rc_sp == CTAP2_OK
+        let (rc_dup, _) = run_set_pin(mut tx, b"5678", px, py, mut resp)
+        assert rc_dup == CTAP2_ERR_PIN_AUTH_INVALID
+
+        // 2 wrong PINs -> 0x31, 3rd wrong PIN -> 0x34 (PIN_AUTH_BLOCKED)
+        assert run_get_pin_token(mut tx, b"0000", px, py, mut tok) == CTAP2_ERR_PIN_INVALID
+        assert run_get_pin_token(mut tx, b"0000", px, py, mut tok) == CTAP2_ERR_PIN_INVALID
+        assert run_get_pin_token(mut tx, b"0000", px, py, mut tok) == CTAP2_ERR_PIN_AUTH_BLOCKED
+        // Even correct PIN is blocked until power cycle; USB reset MUST NOT clear 0x34
+        ctap2_usb_reset(mut tx)
+        assert run_get_pin_token(mut tx, b"1234", px, py, mut tok) == CTAP2_ERR_PIN_AUTH_BLOCKED
+
+        // Simulate power cycle (fresh RAM TxContext, Flash persisted retries=5)
+        let tx2: TxContext = TxContext.new()
+        assert run_get_pin_token(mut tx2, b"1234", px, py, mut tok) == CTAP2_OK
+        // Retries restored to 8 after match
+        let (rc_r1, n_r1) = run_client_pin_sub(mut tx2, PIN_SUB_GET_RETRIES, mut resp)
+        assert rc_r1 == CTAP2_OK
+        let dr1: Decoder = Decoder.new()
+        assert (try read_map_len(mut dr1, resp[0..n_r1])).ok() == .Some(1)
+        assert (try read_uint(mut dr1, resp[0..n_r1])).ok() == .Some(3)
+        assert (try read_uint(mut dr1, resp[0..n_r1])).ok() == .Some(8)
+
+        // changePIN with valid old PIN but invalid new PIN ("ab") -> 0x37, keeps old PIN and retries=8
+        assert run_change_pin(mut tx2, b"1234", b"ab", px, py) == CTAP2_ERR_PIN_POLICY_VIOLATION
+        assert run_get_pin_token(mut tx2, b"1234", px, py, mut tok) == CTAP2_OK
+
+        // changePIN "1234" -> "5678" succeeds and invalidates old pin_token
+        assert run_change_pin(mut tx2, b"1234", b"5678", px, py) == CTAP2_OK
+        assert tx2.token_init == 0
+        assert run_get_pin_token(mut tx2, b"5678", px, py, mut tok) == CTAP2_OK
+
+        // Empty pinAuth touch probe on MakeCredential waits for touch -> 0x31 without decrementing retries
+        let req: [u8; 512] = [0; 512]
+        let cdh: [u8; 32] = [0x55; 32]
+        let n_probe = build_rk_mc_with_pin(b"p.test", b"u1", b"alice", b"Alice", cdh, true, true, b"", mut req)
+        assert ctap2_begin(mut tx2, req[0..n_probe]) == STEP_PENDING_UP
+        let (rc_pr, _) = ctap2_poll(mut tx2, UP_TOUCH, mut resp)
+        assert rc_pr == CTAP2_ERR_PIN_INVALID
+
+        // Exhaust all 8 retries across reboots -> 0x32 (PIN_BLOCKED)
+        assert run_get_pin_token(mut tx2, b"9999", px, py, mut tok) == CTAP2_ERR_PIN_INVALID
+        assert run_get_pin_token(mut tx2, b"9999", px, py, mut tok) == CTAP2_ERR_PIN_INVALID
+        assert run_get_pin_token(mut tx2, b"9999", px, py, mut tok) == CTAP2_ERR_PIN_AUTH_BLOCKED
+        let tx3: TxContext = TxContext.new()
+        assert run_get_pin_token(mut tx3, b"9999", px, py, mut tok) == CTAP2_ERR_PIN_INVALID
+        assert run_get_pin_token(mut tx3, b"9999", px, py, mut tok) == CTAP2_ERR_PIN_INVALID
+        assert run_get_pin_token(mut tx3, b"9999", px, py, mut tok) == CTAP2_ERR_PIN_AUTH_BLOCKED
+        let tx4: TxContext = TxContext.new()
+        assert run_get_pin_token(mut tx4, b"9999", px, py, mut tok) == CTAP2_ERR_PIN_INVALID
+        assert run_get_pin_token(mut tx4, b"9999", px, py, mut tok) == CTAP2_ERR_PIN_BLOCKED
+        assert run_get_pin_token(mut tx4, b"5678", px, py, mut tok) == CTAP2_ERR_PIN_BLOCKED
+
+        // Reset clears PIN_BLOCKED and allows fresh setup
+        assert ctap2_begin(mut tx4, [CMD_RESET]) == STEP_PENDING_UP
+        let (rc_rst, _) = ctap2_poll(mut tx4, UP_TOUCH, mut resp)
+        assert rc_rst == CTAP2_OK
+        assert run_get_pin_token(mut tx4, b"5678", px, py, mut tok) == CTAP2_ERR_PIN_NOT_SET
+    }
+}
+
+test "Discoverable Passkeys (rk: true), UV privacy, newest-first order, GetNextAssertion, and 30s expiry" {
+    let ms = Shared.new_mutex(MockHalState.new())
+    defer Shared.release_mutex(move ms)
+    let h = ms.share()
+    provide { CtapHal.Mock(move h) } {
+        let tx: TxContext = TxContext.new()
+        let req: [u8; 512] = [0; 512]
+        let resp: [u8; 512] = [0; 512]
+        let px: [u8; 32] = [0x11; 32]
+        let py: [u8; 32] = [0x22; 32]
+        let tok: [u8; 32] = [0; 32]
+        let cdh: [u8; 32] = [0x77; 32]
+
+        // Set PIN and obtain pinToken
+        let (rc_sp, _) = run_set_pin(mut tx, b"1234", px, py, mut resp)
+        assert rc_sp == CTAP2_OK
+        assert run_get_pin_token(mut tx, b"1234", px, py, mut tok) == CTAP2_OK
+
+        // MakeCredential without pinAuth when PIN is set -> 0x36 (PIN_REQUIRED)
+        let n_nopin = build_rk_mc_with_pin(b"passkey.test", b"u1", b"alice", b"Alice", cdh, true, false, b"", mut req)
+        assert ctap2_begin(mut tx, req[0..n_nopin]) == CTAP2_ERR_PIN_REQUIRED
+
+        let pa: [u8; 32] = [0; 32]
+        let _ = CtapHal.hmac_sha256(tok, cdh, mut pa)
+
+        // Register user 1 (alice) then user 2 (bob) with rk=true
+        let n_u1 = build_rk_mc_with_pin(b"passkey.test", b"u1", b"alice", b"Alice", cdh, true, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_u1]) == STEP_PENDING_UP
+        let (rc1, l1) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc1 == CTAP2_OK && l1 > 160
+        // Verify UV bit (0x04) + UP (0x01) + AT (0x40) = 0x45 in MakeCredential authData
+        let dm: Decoder = Decoder.new()
+        assert (try read_map_len(mut dm, resp[0..l1])).ok() == .Some(3)
+        assert (try skip_item(mut dm, resp[0..l1])).is_ok()
+        assert (try skip_item(mut dm, resp[0..l1])).is_ok()
+        assert (try skip_item(mut dm, resp[0..l1])).is_ok()
+        let ad_sp = (try read_bstr_span(mut dm, resp[0..l1])).ok()
+        let .Some(ads) = ad_sp else { assert false; return }
+        assert resp[ads.offset + 32] == 0x45
+
+        let n_u2 = build_rk_mc_with_pin(b"passkey.test", b"u2", b"bob", b"Bob", cdh, true, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_u2]) == STEP_PENDING_UP
+        let (rc2, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc2 == CTAP2_OK
+
+        // GetAssertion without allowList and with UV=1 -> returns newest first (bob), numberOfCredentials=2, flags=0x05
+        let n_ga_uv = build_rk_ga_with_pin(b"passkey.test", cdh, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga_uv]) == STEP_PENDING_UP
+        let (rc_g1, lg1) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_g1 == CTAP2_OK && lg1 > 0
+        assert (try validate_canonical_full(resp[0..lg1])).is_ok()
+        let d1: Decoder = Decoder.new()
+        assert (try read_map_len(mut d1, resp[0..lg1])).ok() == .Some(5)
+        assert (try skip_item(mut d1, resp[0..lg1])).is_ok()
+        assert (try skip_item(mut d1, resp[0..lg1])).is_ok()
+        assert (try read_uint(mut d1, resp[0..lg1])).ok() == .Some(2)
+        let ad1 = (try read_bstr_span(mut d1, resp[0..lg1])).ok()
+        let .Some(a1) = ad1 else { assert false; return }
+        assert resp[a1.offset + 32] == 0x05
+        assert (try skip_item(mut d1, resp[0..lg1])).is_ok()
+        assert (try skip_item(mut d1, resp[0..lg1])).is_ok()
+        // key 4: user map with id="u2", name="bob", displayName="Bob"
+        assert (try read_uint(mut d1, resp[0..lg1])).ok() == .Some(4)
+        assert (try read_map_len(mut d1, resp[0..lg1])).ok() == .Some(3)
+        let uk = (try read_tstr_span(mut d1, resp[0..lg1])).ok()
+        assert uk is .Some(uks) && span_eq_bytes(resp[0..lg1], uks, b"id")
+        let uv = (try read_bstr_span(mut d1, resp[0..lg1])).ok()
+        assert uv is .Some(uvs) && span_eq_bytes(resp[0..lg1], uvs, b"u2")
+        assert (try skip_item(mut d1, resp[0..lg1])).is_ok()
+        assert (try skip_item(mut d1, resp[0..lg1])).is_ok()
+        assert (try skip_item(mut d1, resp[0..lg1])).is_ok()
+        assert (try skip_item(mut d1, resp[0..lg1])).is_ok()
+        // key 5: numberOfCredentials = 2
+        assert (try read_uint(mut d1, resp[0..lg1])).ok() == .Some(5)
+        assert (try read_uint(mut d1, resp[0..lg1])).ok() == .Some(2)
+
+        // GetNextAssertion (0x08) requires NO touch, serves alice ("u1"), omits key 5
+        assert ctap2_begin(mut tx, [CMD_GET_NEXT_ASSERTION]) == STEP_PENDING_PROCESSING
+        let (rc_g2, lg2) = ctap2_poll(mut tx, UP_PENDING, mut resp)
+        assert rc_g2 == CTAP2_OK && lg2 > 0
+        let d2: Decoder = Decoder.new()
+        assert (try read_map_len(mut d2, resp[0..lg2])).ok() == .Some(4)
+
+        // Exhausted cursor -> 0x30 (NOT_ALLOWED)
+        assert ctap2_begin(mut tx, [CMD_GET_NEXT_ASSERTION]) == CTAP2_ERR_NOT_ALLOWED
+
+        // GetAssertion without UV (no pinAuth) -> privacy: user map contains ONLY "id" (1 field), flags=0x01
+        let n_ga_nouv = build_rk_ga_with_pin(b"passkey.test", cdh, false, b"", mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga_nouv]) == STEP_PENDING_UP
+        let (rc_g3, lg3) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_g3 == CTAP2_OK
+        let d3: Decoder = Decoder.new()
+        assert (try read_map_len(mut d3, resp[0..lg3])).ok() == .Some(5)
+        assert (try skip_item(mut d3, resp[0..lg3])).is_ok()
+        assert (try skip_item(mut d3, resp[0..lg3])).is_ok()
+        assert (try skip_item(mut d3, resp[0..lg3])).is_ok()
+        assert (try skip_item(mut d3, resp[0..lg3])).is_ok()
+        assert (try skip_item(mut d3, resp[0..lg3])).is_ok()
+        assert (try skip_item(mut d3, resp[0..lg3])).is_ok()
+        assert (try read_uint(mut d3, resp[0..lg3])).ok() == .Some(4)
+        assert (try read_map_len(mut d3, resp[0..lg3])).ok() == .Some(1)
+
+        // Advance clock by 30000ms -> GetNextAssertion expires -> 0x30 (NOT_ALLOWED)
+        ms.with_mutex { m => m.now_ms += ASSERT_CURSOR_TIMEOUT_MS }
+        assert ctap2_begin(mut tx, [CMD_GET_NEXT_ASSERTION]) == CTAP2_ERR_NOT_ALLOWED
+    }
+}
+
+test "BKY1 legacy Flash state upgrades transparently to BKY2 without losing credentials" {
+    let ms = Shared.new_mutex(MockHalState.new())
+    defer Shared.release_mutex(move ms)
+    let h = ms.share()
+    provide { CtapHal.Mock(move h) } {
+        // Synthesize a valid 788-byte BKY1 Flash state with 1 credential
+        let v1: [u8; 788] = [0; 788]
+        copy_range(mut v1, 0, STATE_MAGIC_V1, 0, 4)
+        write_le16(mut v1, 4, 1)
+        write_le32(mut v1, 6, 5)
+        write_le32(mut v1, 10, 7)
+        write_le16(mut v1, 14, 1)
+        let cid: [u8; 32] = [0xAB; 32]
+        let rp_h: [u8; 32] = [0; 32]
+        let _ = CtapHal.sha256(b"ssh:", mut rp_h)
+        let privk: [u8; 32] = [0xCD; 32]
+        copy_range(mut v1, 16, cid, 0, 32)
+        copy_range(mut v1, 48, rp_h, 0, 32)
+        copy_range(mut v1, 80, privk, 0, 32)
+        let crc: u32 = crc32_ieee(v1[0..784])
+        write_le32(mut v1, 784, crc)
+        ms.with_mutex { m =>
+            for i in 0..788 { m.storage[i] = v1[i] }
+            m.storage_len = 788
+        }
+
+        let tx: TxContext = TxContext.new()
+        let req: [u8; 256] = [0; 256]
+        let resp: [u8; 256] = [0; 256]
+        let cdh: [u8; 32] = [0x88; 32]
+        let n_ga = build_get_assert_req(b"ssh:", cdh, true, cid, false, b"", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
+        let (rc, n) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc == CTAP2_OK && n > 0
+        // Persisted storage is now upgraded to BKY2 (2392 bytes)
+        assert ms.with_mutex { m => m.storage_len } == STATE_BYTES
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blood pkg/verify Exhaustive Model Checking:
+//   1. Spec.try_explore  -> exhaustive BFS safety proof across all interleavings
+//   2. Spec.try_liveness -> temporal proof that pending transactions always terminate
+//   3. Spec.try_conform  -> model-to-real-code conformance driving ctap2_{begin,poll,cancel,usb_reset}
+// ---------------------------------------------------------------------------
+
+// Abstract state tracking exact security-relevant CTAP2 state.
+// Bounded to max 2 credentials and 3 total PIN retries (so 1x/2x/3x lockouts and
+// 0-retry permanent PIN_BLOCKED are all exhaustively explored in milliseconds).
+@derive(Eq, Ord, Hash, Copy)
+pub struct CtapModelState {
+    pub phase: u8          // 0=Idle, 1=PendingMc, 2=PendingGa, 3=PendingReset
+    pub uv_latched: bool   // Whether current pending tx carries verified UV token
+    pub pin_set: bool
+    pub retries: u8        // 0..=3 (0 = PIN_BLOCKED)
+    pub consec: u8         // 0..=2 (2 = PIN_AUTH_BLOCKED until PowerCycle)
+    pub token_live: bool   // Volatile active pin_token
+    pub creds: u8          // 0..=2 stored RK credentials for RP
+    pub cursor: u8         // Remaining GetNextAssertion items (0..=1)
+    pub post_reset_epoch: bool
+    pub illegal_sign: bool // Latch: must ALWAYS stay false
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum CtapAction {
+    SetPin
+    PinGood
+    PinBad
+    BeginMcNoPin
+    BeginMcWithPin
+    BeginGa
+    GetNext
+    Touch
+    Cancel
+    Timeout
+    UsbReset
+    PowerCycle
+    BeginReset
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum CtapPred {
+    IsIdle
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum CtapLaw {
+    ResolvePending
+}
+
+@derive(Copy)
+pub struct CtapSecModel {
+    pub max_retries: u8
+    pub max_consec: u8
+    pub max_creds: u8
+}
+
+impl verify.Named<CtapAction> for CtapSecModel {
+    fn action_name(_m: Self, a: CtapAction) -> str {
+        match a {
+            CtapAction.SetPin => "set_pin"
+            CtapAction.PinGood => "pin_good"
+            CtapAction.PinBad => "pin_bad"
+            CtapAction.BeginMcNoPin => "begin_mc_no_pin"
+            CtapAction.BeginMcWithPin => "begin_mc_with_pin"
+            CtapAction.BeginGa => "begin_ga"
+            CtapAction.GetNext => "get_next"
+            CtapAction.Touch => "touch"
+            CtapAction.Cancel => "cancel"
+            CtapAction.Timeout => "timeout"
+            CtapAction.UsbReset => "usb_reset"
+            CtapAction.PowerCycle => "power_cycle"
+            CtapAction.BeginReset => "begin_reset"
+        }
+    }
+}
+
+priv fn ctap_model_step(m: CtapSecModel, s: CtapModelState, a: CtapAction) -> Option<CtapModelState> {
+    let next: CtapModelState = s
+    match a {
+        CtapAction.SetPin => {
+            if s.phase != 0 || s.pin_set { return .None }
+            next.pin_set = true
+            next.retries = m.max_retries
+            next.consec = 0
+            next.token_live = false
+            next.cursor = 0
+            .Some(next)
+        }
+        CtapAction.PinGood => {
+            if s.phase != 0 || !s.pin_set || s.retries == 0 || s.consec >= m.max_consec {
+                return .None
+            }
+            next.retries = m.max_retries
+            next.consec = 0
+            next.token_live = true
+            next.cursor = 0
+            .Some(next)
+        }
+        CtapAction.PinBad => {
+            if s.phase != 0 || !s.pin_set || s.retries == 0 || s.consec >= m.max_consec {
+                return .None
+            }
+            next.retries = s.retries - 1
+            next.consec = s.consec + 1
+            next.cursor = 0
+            .Some(next)
+        }
+        CtapAction.BeginMcNoPin => {
+            if s.phase != 0 || s.pin_set { return .None }
+            next.phase = 1
+            next.uv_latched = false
+            next.cursor = 0
+            .Some(next)
+        }
+        CtapAction.BeginMcWithPin => {
+            if s.phase != 0 || !s.pin_set || !s.token_live || s.consec >= m.max_consec {
+                return .None
+            }
+            next.phase = 1
+            next.uv_latched = true
+            next.cursor = 0
+            .Some(next)
+        }
+        CtapAction.BeginGa => {
+            if s.phase != 0 { return .None }
+            next.phase = 2
+            next.uv_latched = s.pin_set && s.token_live && s.consec < m.max_consec
+            next.cursor = 0
+            .Some(next)
+        }
+        CtapAction.GetNext => {
+            if s.phase != 0 || s.cursor == 0 { return .None }
+            next.cursor = s.cursor - 1
+            .Some(next)
+        }
+        CtapAction.BeginReset => {
+            if s.phase != 0 { return .None }
+            next.phase = 3
+            next.uv_latched = false
+            next.cursor = 0
+            .Some(next)
+        }
+        CtapAction.Touch => {
+            if s.phase == 0 { return .None }
+            if s.phase == 1 {
+                // MakeCredential executes
+                if s.pin_set && !s.uv_latched {
+                    next.illegal_sign = true
+                } else if s.creds < m.max_creds {
+                    next.creds = s.creds + 1
+                }
+            } else if s.phase == 2 {
+                // GetAssertion executes
+                if s.creds > 1 {
+                    next.cursor = s.creds - 1
+                }
+            } else if s.phase == 3 {
+                // Reset wipes credentials, PIN, token, lockout, cursor
+                next.pin_set = false
+                next.retries = m.max_retries
+                next.consec = 0
+                next.token_live = false
+                next.creds = 0
+                next.cursor = 0
+                next.post_reset_epoch = true
+            }
+            next.phase = 0
+            next.uv_latched = false
+            .Some(next)
+        }
+        CtapAction.Cancel => {
+            if s.phase == 0 { return .None }
+            next.phase = 0
+            next.uv_latched = false
+            next.cursor = 0
+            .Some(next)
+        }
+        CtapAction.Timeout => {
+            if s.phase == 0 { return .None }
+            next.phase = 0
+            next.uv_latched = false
+            next.cursor = 0
+            .Some(next)
+        }
+        CtapAction.UsbReset => {
+            // USB bus reset clears active tx, cursor, and active pin_token,
+            // but MUST NOT clear consecutive PIN failure lockout!
+            next.phase = 0
+            next.uv_latched = false
+            next.cursor = 0
+            next.token_live = false
+            .Some(next)
+        }
+        CtapAction.PowerCycle => {
+            // Power cycle clears all RAM state (phase, cursor, token, consec),
+            // while preserving Flash state (pin_set, retries, creds).
+            next.phase = 0
+            next.uv_latched = false
+            next.cursor = 0
+            next.token_live = false
+            next.consec = 0
+            .Some(next)
+        }
+    }
+}
+
+impl verify.Model<CtapModelState, CtapAction> for CtapSecModel {
+    fn init(m: Self, mut out: Vec<CtapModelState>) {
+        out.push(CtapModelState {
+            phase: 0,
+            uv_latched: false,
+            pin_set: false,
+            retries: m.max_retries,
+            consec: 0,
+            token_live: false,
+            creds: 0,
+            cursor: 0,
+            post_reset_epoch: false,
+            illegal_sign: false,
+        })
+    }
+    fn actions(m: Self, s: CtapModelState, mut out: Vec<CtapAction>) {
+        if s.phase != 0 {
+            out.push(CtapAction.Touch)
+            out.push(CtapAction.Cancel)
+            out.push(CtapAction.Timeout)
+            out.push(CtapAction.UsbReset)
+            out.push(CtapAction.PowerCycle)
+            return
+        }
+        if !s.pin_set {
+            out.push(CtapAction.SetPin)
+            out.push(CtapAction.BeginMcNoPin)
+        } else {
+            if s.retries > 0 && s.consec < m.max_consec {
+                out.push(CtapAction.PinGood)
+                out.push(CtapAction.PinBad)
+            }
+            if s.token_live && s.consec < m.max_consec {
+                out.push(CtapAction.BeginMcWithPin)
+            }
+        }
+        out.push(CtapAction.BeginGa)
+        if s.cursor > 0 {
+            out.push(CtapAction.GetNext)
+        }
+        out.push(CtapAction.BeginReset)
+        out.push(CtapAction.UsbReset)
+        out.push(CtapAction.PowerCycle)
+    }
+    fn step(m: Self, s: CtapModelState, a: CtapAction) -> Option<CtapModelState> {
+        ctap_model_step(m, s, a)
+    }
+    fn check(m: Self, s: CtapModelState, mut broken: Vec<verify.FailureId>) {
+        if s.illegal_sign {
+            broken.push(verify.FailureId.invariant("auth", verify.FailureKind.Custom("unauth-sign")))
+        }
+        if !s.pin_set && (s.token_live || s.retries != m.max_retries) {
+            broken.push(verify.FailureId.invariant("pin", verify.FailureKind.Custom("token-without-pin")))
+        }
+        if s.uv_latched && (!s.pin_set || !s.token_live) {
+            broken.push(verify.FailureId.invariant("uv", verify.FailureKind.Custom("uv-without-token")))
+        }
+        if s.retries > m.max_retries || s.consec > m.max_consec {
+            broken.push(verify.FailureId.invariant("bounds", verify.FailureKind.Custom("counter-overflow")))
+        }
+        if s.cursor > 0 && (s.creds < 2 || s.phase != 0) {
+            broken.push(verify.FailureId.invariant("cursor", verify.FailureKind.Custom("orphan-cursor")))
+        }
+    }
+}
+
+impl verify.Temporal<CtapModelState, CtapAction, CtapPred, CtapLaw> for CtapSecModel {
+    fn law(_m: Self, a: CtapAction) -> Option<CtapLaw> {
+        match a {
+            CtapAction.Touch => .Some(CtapLaw.ResolvePending)
+            CtapAction.Cancel => .Some(CtapLaw.ResolvePending)
+            CtapAction.Timeout => .Some(CtapLaw.ResolvePending)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, _law: CtapLaw) -> u8 { 0u8 }
+    fn holds(_m: Self, p: CtapPred, s: CtapModelState) -> bool {
+        match p {
+            CtapPred.IsIdle => s.phase == 0
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<CtapPred>>, mut fair: Vec<verify.Fairness<CtapLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: CtapPred.IsIdle })
+        fair.push(verify.Fairness.Weak { law: CtapLaw.ResolvePending })
+    }
+}
+
+test "pkg/verify: exhaustive safety + liveness proof over CTAP2 ClientPIN + RK state machine" {
+    let model = CtapSecModel { max_retries: 3, max_consec: 2, max_creds: 2 }
+    let spec = verify.spec<CtapSecModel, CtapModelState, CtapAction>(model)
+    let found = spec.try_explore(.{ name: "ctap2_sec" })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert states >= 50
+        assert edges > states
+        assert depth >= 4
+    } else {
+        assert false
+    }
+
+    let live = spec.try_liveness(found.space.clone(), .{ name: "ctap2_live" })
+    if live is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, sccs, .. } } {
+        assert states >= 50
+        assert sccs >= 1
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model-to-Real-Code Conformance Proof (Spec.try_conform)
+// Drives the ACTUAL ctap2_begin / ctap2_poll / ctap2_cancel / ctap2_usb_reset
+// implementation across every reachable transition in the explored graph.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct ConformState {
+    pub phase: u8          // 0=Idle, 1=Mc, 2=Ga, 3=Reset
+    pub pin_set: bool
+    pub token_live: bool
+    pub creds: u8          // 0..=2
+    pub cursor: u8         // 0..=1
+    pub consec: u8         // 0..=3
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ConformAct {
+    SetPin
+    GetToken
+    BadPin
+    McStart
+    GaStart
+    NextAssert
+    Touch
+    Cancel
+    UsbReset
+    ResetStart
+}
+
+@derive(Copy)
+pub struct CtapConformModel {}
+
+impl verify.Named<ConformAct> for CtapConformModel {
+    fn action_name(_m: Self, a: ConformAct) -> str {
+        match a {
+            ConformAct.SetPin => "set_pin"
+            ConformAct.GetToken => "get_token"
+            ConformAct.BadPin => "bad_pin"
+            ConformAct.McStart => "mc_start"
+            ConformAct.GaStart => "ga_start"
+            ConformAct.NextAssert => "next_assert"
+            ConformAct.Touch => "touch"
+            ConformAct.Cancel => "cancel"
+            ConformAct.UsbReset => "usb_reset"
+            ConformAct.ResetStart => "reset_start"
+        }
+    }
+}
+
+impl verify.Model<ConformState, ConformAct> for CtapConformModel {
+    fn init(_m: Self, mut out: Vec<ConformState>) {
+        out.push(ConformState { phase: 0, pin_set: false, token_live: false, creds: 0, cursor: 0, consec: 0 })
+    }
+    fn actions(_m: Self, s: ConformState, mut out: Vec<ConformAct>) {
+        if s.phase != 0 {
+            out.push(ConformAct.Touch)
+            out.push(ConformAct.Cancel)
+            out.push(ConformAct.UsbReset)
+            return
+        }
+        if !s.pin_set {
+            out.push(ConformAct.SetPin)
+            if s.creds < 2 { out.push(ConformAct.McStart) }
+        } else {
+            if s.consec < 3 {
+                out.push(ConformAct.GetToken)
+                out.push(ConformAct.BadPin)
+            }
+            if s.token_live && s.consec < 3 && s.creds < 2 {
+                out.push(ConformAct.McStart)
+            }
+        }
+        out.push(ConformAct.GaStart)
+        if s.cursor > 0 {
+            out.push(ConformAct.NextAssert)
+        }
+        out.push(ConformAct.ResetStart)
+        out.push(ConformAct.UsbReset)
+    }
+    fn step(_m: Self, s: ConformState, a: ConformAct) -> Option<ConformState> {
+        let n: ConformState = s
+        match a {
+            ConformAct.SetPin => {
+                if s.phase != 0 || s.pin_set { return .None }
+                n.pin_set = true
+                n.token_live = false
+                n.consec = 0
+                n.cursor = 0
+                .Some(n)
+            }
+            ConformAct.GetToken => {
+                if s.phase != 0 || !s.pin_set || s.consec >= 3 { return .None }
+                n.token_live = true
+                n.consec = 0
+                n.cursor = 0
+                .Some(n)
+            }
+            ConformAct.BadPin => {
+                if s.phase != 0 || !s.pin_set || s.consec >= 3 { return .None }
+                n.consec = s.consec + 1
+                n.cursor = 0
+                .Some(n)
+            }
+            ConformAct.McStart => {
+                if s.phase != 0 || s.creds >= 2 { return .None }
+                if s.pin_set && (!s.token_live || s.consec >= 3) { return .None }
+                n.phase = 1
+                n.cursor = 0
+                .Some(n)
+            }
+            ConformAct.GaStart => {
+                if s.phase != 0 { return .None }
+                n.phase = 2
+                n.cursor = 0
+                .Some(n)
+            }
+            ConformAct.NextAssert => {
+                if s.phase != 0 || s.cursor == 0 { return .None }
+                n.cursor = s.cursor - 1
+                .Some(n)
+            }
+            ConformAct.ResetStart => {
+                if s.phase != 0 { return .None }
+                n.phase = 3
+                n.cursor = 0
+                .Some(n)
+            }
+            ConformAct.Touch => {
+                if s.phase == 0 { return .None }
+                if s.phase == 1 {
+                    n.creds = s.creds + 1
+                } else if s.phase == 2 {
+                    n.cursor = if s.creds > 1 { s.creds - 1 } else { 0 }
+                } else if s.phase == 3 {
+                    n.pin_set = false
+                    n.token_live = false
+                    n.creds = 0
+                    n.cursor = 0
+                    n.consec = 0
+                }
+                n.phase = 0
+                .Some(n)
+            }
+            ConformAct.Cancel => {
+                if s.phase == 0 { return .None }
+                n.phase = 0
+                n.cursor = 0
+                .Some(n)
+            }
+            ConformAct.UsbReset => {
+                n.phase = 0
+                n.cursor = 0
+                n.token_live = false
+                .Some(n)
+            }
+        }
+    }
+    fn check(_m: Self, s: ConformState, mut broken: Vec<verify.FailureId>) {
+        if !s.pin_set && s.token_live {
+            broken.push(verify.FailureId.invariant("pin", verify.FailureKind.Custom("token-without-pin")))
+        }
+        if s.cursor > 0 && (s.creds < 2 || s.phase != 0) {
+            broken.push(verify.FailureId.invariant("cursor", verify.FailureKind.Custom("bad-cursor")))
+        }
+    }
+}
+
+struct RealCtapSut {
+    pub tx: TxContext
+    pub storage: [u8; 2392]
+    pub storage_len: u64
+    pub rng_counter: u64
+    pub keygen_calls: u64
+    pub sign_calls: u64
+    pub last_tok: [u8; 32]
+    pub user_seq: u8
+}
+
+impl verify.Sut<ConformState, ConformAct> for RealCtapSut {
+    fn reset(mut sut: Self) {
+        sut.tx = TxContext.new()
+        sut.storage_len = 0
+        for i in 0..2392 { sut.storage[i] = 0 }
+        sut.rng_counter = 1
+        sut.keygen_calls = 0
+        sut.sign_calls = 0
+        for i in 0..32 { sut.last_tok[i] = 0 }
+        sut.user_seq = 0
+    }
+    fn apply(mut sut: Self, a: ConformAct) fails { verify.Refused } {
+        let init_hal: MockHalState = MockHalState.new()
+        init_hal.storage_len = sut.storage_len
+        for i in 0..sut.storage_len { init_hal.storage[i] = sut.storage[i] }
+        init_hal.rng_counter = sut.rng_counter
+        init_hal.keygen_calls = sut.keygen_calls
+        init_hal.sign_calls = sut.sign_calls
+        let ms = Shared.new_mutex(move init_hal)
+        let h = ms.share()
+        let ok: bool = provide { CtapHal.Mock(move h) } {
+            let resp: [u8; 512] = [0; 512]
+            let req: [u8; 512] = [0; 512]
+            let px: [u8; 32] = [0x21; 32]
+            let py: [u8; 32] = [0x43; 32]
+            let cdh: [u8; 32] = [0x65; 32]
+            match a {
+                ConformAct.SetPin => {
+                    let (rc, _) = run_set_pin(mut sut.tx, b"1234", px, py, mut resp)
+                    rc == CTAP2_OK
+                }
+                ConformAct.GetToken => {
+                    let tok: [u8; 32] = [0; 32]
+                    let rc = run_get_pin_token(mut sut.tx, b"1234", px, py, mut tok)
+                    if rc == CTAP2_OK {
+                        copy_range(mut sut.last_tok, 0, tok, 0, 32)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ConformAct.BadPin => {
+                    let tok: [u8; 32] = [0; 32]
+                    let rc = run_get_pin_token(mut sut.tx, b"9999", px, py, mut tok)
+                    rc == CTAP2_ERR_PIN_INVALID || rc == CTAP2_ERR_PIN_AUTH_BLOCKED || rc == CTAP2_ERR_PIN_BLOCKED
+                }
+                ConformAct.McStart => {
+                    sut.user_seq += 1
+                    let uid: [u8; 2] = [0x55, sut.user_seq]
+                    let pin_set: bool = sut.storage_len == STATE_BYTES && sut.storage[16] == 1
+                    let pa: [u8; 32] = [0; 32]
+                    let _ = CtapHal.hmac_sha256(sut.last_tok, cdh, mut pa)
+                    let n = build_rk_mc_with_pin(b"c.test", uid, b"u", b"U", cdh, true, pin_set, pa[0..16], mut req)
+                    ctap2_begin(mut sut.tx, req[0..n]) == STEP_PENDING_UP
+                }
+                ConformAct.GaStart => {
+                    let n = build_rk_ga_with_pin(b"c.test", cdh, false, b"", mut req)
+                    ctap2_begin(mut sut.tx, req[0..n]) == STEP_PENDING_UP
+                }
+                ConformAct.NextAssert => {
+                    if ctap2_begin(mut sut.tx, [CMD_GET_NEXT_ASSERTION]) != STEP_PENDING_PROCESSING {
+                        false
+                    } else {
+                        let (rc, _) = ctap2_poll(mut sut.tx, UP_PENDING, mut resp)
+                        rc == CTAP2_OK
+                    }
+                }
+                ConformAct.ResetStart => {
+                    ctap2_begin(mut sut.tx, [CMD_RESET]) == STEP_PENDING_UP
+                }
+                ConformAct.Touch => {
+                    let (rc, _) = ctap2_poll(mut sut.tx, UP_TOUCH, mut resp)
+                    rc == CTAP2_OK || rc == CTAP2_ERR_NO_CREDENTIALS
+                }
+                ConformAct.Cancel => {
+                    ctap2_cancel(mut sut.tx)
+                    true
+                }
+                ConformAct.UsbReset => {
+                    ctap2_usb_reset(mut sut.tx)
+                    true
+                }
+            }
+        }
+        ms.with_mutex { m =>
+            sut.storage_len = m.storage_len
+            for i in 0..m.storage_len { sut.storage[i] = m.storage[i] }
+            sut.rng_counter = m.rng_counter
+            sut.keygen_calls = m.keygen_calls
+            sut.sign_calls = m.sign_calls
+        }
+        Shared.release_mutex(move ms)
+        if !ok { fail verify.Refused {} }
+    }
+    fn observe(sut: Self) -> ConformState {
+        let ph: u8 = if sut.tx.phase == PHASE_IDLE {
+            0
+        } else if sut.tx.cmd == CMD_MAKE_CREDENTIAL {
+            1
+        } else if sut.tx.cmd == CMD_GET_ASSERTION {
+            2
+        } else {
+            3
+        }
+        let pin_set: bool = sut.storage_len == STATE_BYTES && sut.storage[16] == 1
+        let creds: u8 = if sut.storage_len == STATE_BYTES {
+            read_le16(sut.storage, 14).to_u8()
+        } else {
+            0u8
+        }
+        let rem_cursor: u8 = if sut.tx.cursor_active == 1 && sut.tx.cursor_total > sut.tx.cursor_next {
+            sut.tx.cursor_total - sut.tx.cursor_next
+        } else {
+            0
+        }
+        ConformState {
+            phase: ph,
+            pin_set,
+            token_live: sut.tx.token_init == 1,
+            creds,
+            cursor: rem_cursor,
+            consec: sut.tx.consec_pin_fails,
+        }
+    }
+}
+
+test "pkg/verify: Spec.try_conform proves real Blood CTAP2 code matches formal model on every edge" {
+    let sp = verify.spec<CtapConformModel, ConformState, ConformAct>(CtapConformModel {})
+    let explored = sp.try_explore(.{ name: "ctap2_conform_space" })
+    assert explored.verdict is verify.Proof.Proved { .. }
+    let sut = RealCtapSut {
+        tx: TxContext.new(),
+        storage: [0; 2392],
+        storage_len: 0,
+        rng_counter: 1,
+        keygen_calls: 0,
+        sign_calls: 0,
+        last_tok: [0; 32],
+        user_seq: 0,
+    }
+    let res = sp.try_conform(explored.space, mut sut, .{ name: "ctap2_conform" })
+    if res is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states >= 30
+        assert edges > states
+    } else {
+        assert false
+    }
+}

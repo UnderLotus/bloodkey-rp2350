@@ -9,6 +9,7 @@
 
 #include "blood_ctap_ffi.h"
 #include <string.h>
+#include "pico/time.h"
 
 /* Raw Blood @export symbols from libblood_ctap.a */
 extern uint32_t blood_ctap2_tx_size(void);
@@ -16,8 +17,8 @@ extern uint8_t  blood_ctap2_poll_raw(uint8_t up_event,
                                      uint8_t *resp, size_t resp_cap,
                                      uint8_t *resp_len_le4, size_t resp_len_cap);
 
-/* Static SRAM buffer backing Blood's stateless CtapTxStore (1035 bytes). */
-#define BLOOD_TX_BUF_CAP 1088u
+/* Static SRAM buffer backing Blood's stateless CtapTxStore (TxContext + PinSession + AssertCursor). */
+#define BLOOD_TX_BUF_CAP 1536u
 static uint8_t s_tx_wire_buf[BLOOD_TX_BUF_CAP];
 
 static void write_le32(uint8_t *dst, uint32_t v) {
@@ -82,6 +83,28 @@ uint8_t hal_ecdsa_p256_sign(const uint8_t *priv32, const uint8_t *digest32,
     }
     write_le32(der_len_le4, der_len);
     return 0u;
+}
+
+uint8_t hal_ecdh_p256(const uint8_t *priv32, const uint8_t *peer_pub64, uint8_t *shared32) {
+    return bky_hal_p256_ecdh(priv32, peer_pub64, shared32);
+}
+
+uint8_t hal_aes256_cbc_crypt(const uint8_t *key32, uint8_t encrypt,
+                             const uint8_t *input, uint32_t in_len, uint8_t *output) {
+    return bky_hal_aes256_cbc(key32, encrypt, input, (size_t)in_len, output);
+}
+
+uint8_t hal_hmac_sha256(const uint8_t *key, uint32_t key_len,
+                        const uint8_t *data, uint32_t data_len, uint8_t *out32) {
+    return bky_hal_hmac_sha256(key, (size_t)key_len, data, (size_t)data_len, out32);
+}
+
+uint32_t bky_hal_uptime_ms(void) {
+    return to_ms_since_boot(get_absolute_time());
+}
+
+uint32_t hal_uptime_ms(void) {
+    return bky_hal_uptime_ms();
 }
 
 uint8_t hal_load_state(uint8_t *out, uint32_t cap, uint8_t *out_len_le4) {

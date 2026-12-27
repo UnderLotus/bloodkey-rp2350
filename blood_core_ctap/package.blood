@@ -1,19 +1,25 @@
 Package {
     name: "bloodkey_ctap"
+    test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
         symbols: [
             "blood_ctap2_begin",
             "blood_ctap2_poll_raw",
             "blood_ctap2_cancel",
+            "blood_ctap2_usb_reset",
             "blood_ctap2_tx_size",
             "hal_random_bytes",
             "hal_sha256",
             "hal_ecdsa_p256_keygen",
             "hal_ecdsa_p256_sign",
+            "hal_ecdh_p256",
+            "hal_aes256_cbc_crypt",
+            "hal_hmac_sha256",
             "hal_load_state",
             "hal_save_state",
             "hal_reset_state",
             "hal_poll_presence",
+            "hal_uptime_ms",
             "hal_load_tx",
             "hal_save_tx",
         ]

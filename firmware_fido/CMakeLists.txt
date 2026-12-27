@@ -58,8 +58,8 @@ target_compile_definitions(bloodkey_fido PRIVATE
     BLOODKEY_USING_STUB=${BLOODKEY_USING_STUB}
     BLOODKEY_CDC_SIM_TOUCH=$<IF:$<BOOL:${BLOODKEY_CDC_SIM_TOUCH}>,1,0>
 
-    # Explicit stack budget for mbedTLS P-256 + CBOR + TinyUSB (16 KiB)
-    PICO_STACK_SIZE=0x4000
+    # Explicit stack budget for mbedTLS P-256 ECDH/ECDSA + BKY2 + CBOR + TinyUSB (24 KiB)
+    PICO_STACK_SIZE=0x6000
 
     # Custom 4-interface composite TinyUSB device:
     #   ITF 0 & 1 : CDC ACM

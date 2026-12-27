@@ -10,9 +10,9 @@ Experimental FIDO2 / CTAP2 (`FIDO_2_0`, `ES256`) USB security key firmware writt
 
 ## Scope & Limits
 
-- **Supported:** `FIDO_2_0`, `ES256` (P-256), non-discoverable stateful credentials (up to 8 stored in A/B QSPI Flash), `packed` self-attestation (`fmt="packed"`, `attStmt={"alg": -7, "sig": ...}`), `GetInfo`, `MakeCredential`, `GetAssertion`, `Reset` (within 10s of boot), `CTAPHID` (`INIT`, `PING`, `CBOR`, `CANCEL`, `KEEPALIVE`, `ERROR`).
-- **Not implemented:** `ClientPIN`, `UV`, discoverable credentials (`rk`), `U2F`, power-cut tear testing.
-- **Crypto boundary:** `mbedTLS` (ECDSA P-256, SHA-256, hardware-seeded `CTR_DRBG`) runs in C; Blood owns CTAP2 canonical CBOR, transaction state machine, and compile-time `linear UserPresenceToken`.
+- **Supported:** `FIDO_2_0`, `ES256` (P-256), `ClientPIN` Protocol 1 (`getRetries`, `getKeyAgreement`, `setPIN`, `changePIN`, `getPinToken`, 3x consecutive `PIN_AUTH_BLOCKED` / 8x total `PIN_BLOCKED`, fail-closed Flash retry decrement), discoverable Passkeys (`rk: true`, up to 8 credentials in A/B QSPI Flash with `BKY1 -> BKY2` migration), `packed` self-attestation (`fmt="packed"`), `GetInfo`, `MakeCredential`, `GetAssertion`, `GetNextAssertion` (30s cursor + CID binding), `Reset` (within 10s of boot), `CTAPHID` (`INIT`, `PING`, `CBOR`, `CANCEL`, `KEEPALIVE`, `ERROR`).
+- **Not implemented:** CTAP 2.1 extensions (`credProtect`, `credentialManagement`, `largeBlobs`), ClientPIN Protocol 2, `U2F`, power-cut tear testing.
+- **Crypto boundary:** `mbedTLS` (ECDSA P-256, ECDH P-256, AES-256-CBC, zero-heap RFC 2104 HMAC-SHA-256, SHA-256, hardware-seeded `CTR_DRBG`) runs in C; Blood owns CTAP2 canonical CBOR, `ClientPIN` + Passkey state machine, and compile-time `linear UserPresenceToken` / `UserVerificationToken`.
 
 ## Architecture
 
@@ -26,6 +26,7 @@ Experimental FIDO2 / CTAP2 (`FIDO_2_0`, `ES256`) USB security key firmware writt
 |    ITF 2:   pico_usb_reset           - linear UserPresenceToken       |
 |    ITF 3:   FIDO2 HID (0xF1D0/0x01)  - @budget(max_heap_allocs: 0)    |
 |  - mbedTLS P-256 / SHA-256 / DRBG    - wasm32 IR -> LLVM 23 RV32IMAC  |
+|    + ECDH / AES-256-CBC / HMAC       - ClientPIN v1 + Passkeys (rk)   |
 |  - QSPI Flash A/B [0x3FE000,0x400000)  (no host runtime)              |
 |  - SRAM BOOTSEL touch + PIO WS2812                                    |
 +-----------------------------------------------------------------------+
@@ -35,12 +36,13 @@ Experimental FIDO2 / CTAP2 (`FIDO_2_0`, `ES256`) USB security key firmware writt
 
 | Item | Result |
 | :--- | :--- |
-| Blood CTAP2 archive (`libblood_ctap.a`) | `25,888 B` `.text`, `0 B` `.data`, `0 B` `.bss` |
-| Full firmware ELF (`bloodkey_fido.elf`) | `125.8 KB` `.text`, `14.8 KB` `.bss`, `0` OTP write/lock symbols |
-| Host Blood unit tests (`blood test`) | `8/8` passed (`@budget(max_heap_allocs: 0)` verified) |
-| Hardware FIDO2 suite (`verify_fido_hw.py`) | `10/10` passed (`picotool reboot -f`, packed self-attestation & assertion ES256 DER verify, Reset old-slot wipe) |
+| Blood CTAP2 archive (`libblood_ctap.a`) | `51,206 B` `.text`, `0 B` `.data`, `0 B` `.bss` |
+| Full firmware ELF (`bloodkey_fido.elf`) | `153.3 KB` `.text`, `15.0 KB` `.bss`, `0` OTP write/lock symbols, `3,934 KiB` Flash free |
+| Host Blood unit tests (`blood test`) | `13/13` passed (`@budget(max_heap_allocs: 0)` verified, `BKY1 -> BKY2` migration verified) |
+| Blood `pkg/verify` model checking | `Spec.explore` + `Spec.liveness`: `Proof.Proved` (`278` states, `1,456` edges, depth `15`); `Spec.conform` on real CTAP2 code: `Proof.Proved` (`98` states, `363` edges) |
+| Hardware FIDO2/Passkey suite (`verify_fido_hw.py`) | `14/14` passed (`ClientPIN` v1 + 3x lockout + reboot unlock + 2 Passkeys + `GetNextAssertion` + UV=0 PII privacy + ES256 DER verify + `Reset` old-slot wipe) |
 | Real browser test (`webauthn.io`) | Register + Authenticate passed with physical `BOOT` button press |
-| OpenSSH hardware key (`ecdsa-sk`) | `ssh-keygen -t ecdsa-sk` enroll + `-Y sign`/`verify` (`git` namespace) + `git commit -S` passed with physical `BOOT` press |
+| OpenSSH hardware key (`ecdsa-sk`) | `ssh-keygen -t ecdsa-sk` enroll + `-Y sign`/`verify` (`git` namespace) + `git commit -S` (GitHub `Verified`) + live `BKY1 -> BKY2` migration passed |
 
 ## Prerequisites (macOS Apple Silicon)
 
@@ -78,14 +80,9 @@ picotool load -f -v -x build/fw_fido_blood/bloodkey_fido.uf2
 uv run --with fido2 --with cryptography python3 tools/test_physical_touch.py
 ```
 
-### 2. Browser test (`https://webauthn.io`)
+### 2. Browser Passkey test (`https://webauthn.io`)
 
-Under **Advanced Settings**, set:
-- Attachment: `Cross-Platform`
-- Discoverable Credential: `Discouraged`
-- User Verification: `Discouraged`
-
-Click **Register** or **Authenticate**. When the LED blinks blue, tap the onboard `BOOT` button once.
+Default settings work out of the box (Discoverable Credential + User Verification via `ClientPIN` Protocol 1). Click **Register**, choose **Security Key**, set/enter your PIN when prompted by the OS/browser, and tap the onboard `BOOT` button when the LED blinks blue. Click **Authenticate** to sign in with the stored Passkey.
 
 ### 3. OpenSSH `ecdsa-sk` & Git commit signing
 

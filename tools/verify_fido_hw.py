@@ -34,6 +34,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from fido2.ctap import CtapError
 from fido2.ctap2 import Ctap2
+from fido2.ctap2.pin import ClientPin, PinProtocolV1
 from fido2.hid import CtapHidDevice
 
 
@@ -123,13 +124,14 @@ def main() -> int:
 
     ctap = Ctap2(dev)
     info = ctap.get_info()
-    print(f"  versions={info.versions} aaguid={info.aaguid} options={info.options} max_msg_size={info.max_msg_size}")
+    print(f"  versions={info.versions} aaguid={info.aaguid} options={info.options} pin_protocols={info.pin_uv_protocols} max_msg_size={info.max_msg_size}")
     assert info.versions == ["FIDO_2_0"], f"Unexpected versions: {info.versions}"
     assert info.max_msg_size == 1024
-    assert info.options.get("rk") is False
+    assert info.options.get("rk") is True
     assert info.options.get("up") is True
-    assert "clientPin" not in info.options and "uv" not in info.options
-    print("[PASS] authenticatorGetInfo strictly matches FIDO_2_0 slice")
+    assert "clientPin" in info.options and "uv" not in info.options
+    assert info.pin_uv_protocols == [1], f"Expected pinProtocols=[1], got {info.pin_uv_protocols}"
+    print("[PASS] authenticatorGetInfo strictly matches Phase 4 FIDO_2_0 + ClientPIN v1 + RK slice")
 
     print("=== [3] Clean slate via authenticatorReset (within 10s boot window) ===")
     t = trigger_sim_touch_after(0.25)
@@ -261,11 +263,131 @@ def main() -> int:
     finally:
         t.join()
 
+    print("=== [11] Phase 4 ClientPIN v1: setPIN, changePIN, 3x lockout, reboot unlock, getPinToken ===")
+    pin_client = ClientPin(ctap, PinProtocolV1())
+    assert pin_client.get_pin_retries()[0] == 8
+    pin_client.set_pin("1234")
+    info_pin = ctap.get_info()
+    assert info_pin.options.get("clientPin") is True, f"Expected clientPin=True, got {info_pin.options}"
+    pin_client.change_pin("1234", "5678")
+
+    # 3 consecutive wrong PINs -> 0x31, 0x31, 0x34 (PIN_AUTH_BLOCKED)
+    for idx, expected in enumerate((CtapError.ERR.PIN_INVALID, CtapError.ERR.PIN_INVALID, CtapError.ERR.PIN_AUTH_BLOCKED), 1):
+        try:
+            pin_client.get_pin_token("0000")
+            raise AssertionError(f"Expected wrong PIN error #{idx}")
+        except CtapError as e:
+            assert e.code == expected, f"Guess #{idx}: expected 0x{expected:02x}, got {e}"
+    # Even right PIN must fail with PIN_AUTH_BLOCKED until reboot
+    try:
+        pin_client.get_pin_token("5678")
+        raise AssertionError("Expected PIN_AUTH_BLOCKED before reboot")
+    except CtapError as e:
+        assert e.code == CtapError.ERR.PIN_AUTH_BLOCKED, f"Expected 0x34, got {e}"
+    print("[PASS] ClientPIN setPIN, changePIN, and 3x consecutive PIN_AUTH_BLOCKED verified")
+
+    dev.close()
+    res = subprocess.run(["picotool", "reboot", "-f"], text=True, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"picotool reboot -f failed: {res.stdout} {res.stderr}")
+    time.sleep(2.0)
+
+    dev = wait_for_fido_device()
+    ctap = Ctap2(dev)
+    pin_client = ClientPin(ctap, PinProtocolV1())
+    assert pin_client.get_pin_retries()[0] == 5, f"Expected persisted retries=5 after reboot, got {pin_client.get_pin_retries()}"
+    pin_token = pin_client.get_pin_token("5678")
+    assert len(pin_token) == 32
+    assert pin_client.get_pin_retries()[0] == 8, "Expected retries restored to 8 after valid PIN"
+    print("[PASS] Reboot cleared PIN_AUTH_BLOCKED, preserved persisted retries=5, and getPinToken restored retries=8")
+
+    print("=== [12] Phase 4 Discoverable Passkeys (rk=True + UV=1) ===")
+    pk_rp_id = "passkey.bloodkey.test"
+    pk_rp = {"id": pk_rp_id, "name": "BloodKey Passkey RP"}
+    cdh_pk1 = hashlib.sha256(b"passkey-mc-1").digest()
+    auth1 = PinProtocolV1().authenticate(pin_token, cdh_pk1)
+
+    # Without pinAuth while PIN is set -> PIN_REQUIRED (0x36)
+    try:
+        ctap.make_credential(cdh_pk1, pk_rp, {"id": b"pk-alice", "name": "alice@test", "displayName": "Alice"}, params, options={"rk": True})
+        raise AssertionError("Expected PIN_REQUIRED (0x36)")
+    except CtapError as e:
+        assert e.code == 0x36, f"Expected 0x36 (PIN_REQUIRED), got {e}"
+
+    t = trigger_sim_touch_after(0.25)
+    att_alice = ctap.make_credential(
+        cdh_pk1, pk_rp, {"id": b"pk-alice", "name": "alice@test", "displayName": "Alice"},
+        params, options={"rk": True}, pin_uv_param=auth1, pin_uv_protocol=1,
+    )
+    t.join()
+    assert att_alice.auth_data.flags == 0x45, f"Expected flags 0x45 (UP|UV|AT), got 0x{att_alice.auth_data.flags:02x}"
+    pub_alice = cose_ec2_to_public_key(att_alice.auth_data.credential_data.public_key)
+    pub_alice.verify(att_alice.att_stmt["sig"], bytes(att_alice.auth_data) + cdh_pk1, ec.ECDSA(hashes.SHA256()))
+
+    cdh_pk2 = hashlib.sha256(b"passkey-mc-2").digest()
+    auth2 = PinProtocolV1().authenticate(pin_token, cdh_pk2)
+    t = trigger_sim_touch_after(0.25)
+    att_bob = ctap.make_credential(
+        cdh_pk2, pk_rp, {"id": b"pk-bob", "name": "bob@test", "displayName": "Bob"},
+        params, options={"rk": True}, pin_uv_param=auth2, pin_uv_protocol=1,
+    )
+    t.join()
+    assert att_bob.auth_data.flags == 0x45
+    pub_bob = cose_ec2_to_public_key(att_bob.auth_data.credential_data.public_key)
+    pub_bob.verify(att_bob.att_stmt["sig"], bytes(att_bob.auth_data) + cdh_pk2, ec.ECDSA(hashes.SHA256()))
+    print("[PASS] 2 Discoverable Passkeys registered with UV=1 (0x45) + packed self-attestation verified")
+
+    print("=== [13] Phase 4 Passkey GetAssertion (no allowList) + GetNextAssertion + UV privacy ===")
+    cdh_pga = hashlib.sha256(b"passkey-ga-1").digest()
+    auth_ga = PinProtocolV1().authenticate(pin_token, cdh_pga)
+    t = trigger_sim_touch_after(0.25)
+    ga1 = ctap.get_assertion(pk_rp_id, cdh_pga, pin_uv_param=auth_ga, pin_uv_protocol=1)
+    t.join()
+    assert ga1.auth_data.flags == 0x05, f"Expected UP|UV (0x05), got 0x{ga1.auth_data.flags:02x}"
+    assert ga1.number_of_credentials == 2, f"Expected 2 credentials, got {ga1.number_of_credentials}"
+    assert ga1.user["id"] == b"pk-bob" and ga1.user.get("name") == "bob@test" and ga1.user.get("displayName") == "Bob"
+    pub_bob.verify(ga1.signature, bytes(ga1.auth_data) + cdh_pga, ec.ECDSA(hashes.SHA256()))
+
+    # GetNextAssertion requires NO extra touch!
+    ga2 = ctap.get_next_assertion()
+    assert ga2.auth_data.flags == 0x05
+    assert ga2.number_of_credentials is None
+    assert ga2.user["id"] == b"pk-alice" and ga2.user.get("name") == "alice@test" and ga2.user.get("displayName") == "Alice"
+    pub_alice.verify(ga2.signature, bytes(ga2.auth_data) + cdh_pga, ec.ECDSA(hashes.SHA256()))
+
+    # Exhausted cursor -> NOT_ALLOWED (0x30)
+    try:
+        ctap.get_next_assertion()
+        raise AssertionError("Expected NOT_ALLOWED (0x30) after cursor exhaustion")
+    except CtapError as e:
+        assert e.code == CtapError.ERR.NOT_ALLOWED, f"Expected 0x30, got {e}"
+
+    # Privacy check: GetAssertion without pinAuth (UV=0) must NOT disclose user.name/displayName
+    t = trigger_sim_touch_after(0.25)
+    ga_nouv = ctap.get_assertion(pk_rp_id, cdh_pga)
+    t.join()
+    assert ga_nouv.auth_data.flags == 0x01
+    assert ga_nouv.user == {"id": b"pk-bob"}, f"UV=0 must hide PII, got {ga_nouv.user}"
+    print("[PASS] Discoverable GetAssertion (newest-first), GetNextAssertion (no extra touch), and UV=0 PII privacy verified")
+
+    print("=== [14] Final Reset wipes PIN and Passkeys cleanly ===")
+    dev.close()
+    res = subprocess.run(["picotool", "reboot", "-f"], text=True, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"picotool reboot -f failed: {res.stdout} {res.stderr}")
+    time.sleep(2.0)
+    dev = wait_for_fido_device()
+    ctap = Ctap2(dev)
+    t = trigger_sim_touch_after(0.25)
+    ctap.reset()
+    t.join()
+    assert ctap.get_info().options.get("clientPin") is False
+
     final_status = cdc_cmd(b"?f", wait_s=0.4)
     print("  Final CDC:", final_status)
     assert "TRAPS=0" in final_status, f"Unexpected traps: {final_status}"
     dev.close()
-    print("=== GATE G3 END-TO-END HARDWARE FIDO2 VERIFICATION PASSED (10/10) ===")
+    print("=== GATE G3 + PHASE 4 END-TO-END HARDWARE FIDO2/PASSKEY VERIFICATION PASSED (14/14) ===")
     return 0
 
 
