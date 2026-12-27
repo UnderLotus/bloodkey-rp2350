@@ -35,6 +35,7 @@ static uint8_t s_rx_count = 0u;
 /* Monotonic CID allocator (skips 0 and 0xFFFFFFFF). */
 static uint32_t s_next_cid = 1u;
 static uint32_t s_cursor_cid = 0u;
+static uint32_t s_cm_cid = 0u;
 
 /* Multi-packet RX assembly state. */
 static struct {
@@ -129,6 +130,7 @@ static void queue_error(uint32_t cid, uint8_t err_code) {
 
 static void abort_txn(void) {
     s_cursor_cid = 0u;
+    s_cm_cid = 0u;
     if (s_txn.active) {
         blood_ctap2_cancel();
         if (s_txn.up_armed) {
@@ -165,6 +167,11 @@ static void finish_txn_with_status(uint8_t status, const uint8_t *cbor, uint32_t
         s_cursor_cid = cid;
     } else if (status != BLOOD_CTAP2_OK || finished_cmd != 0x08u) {
         s_cursor_cid = 0u;
+    }
+    if (status == BLOOD_CTAP2_OK && finished_cmd == 0x41u) {
+        s_cm_cid = cid;
+    } else if (status != BLOOD_CTAP2_OK || finished_cmd != 0x41u) {
+        s_cm_cid = 0u;
     }
     s_txn.active = 0u;
     s_txn.pending_code = 0u;
@@ -269,6 +276,16 @@ static void dispatch_message(uint32_t cid, uint8_t cmd, const uint8_t *payload, 
             }
         } else {
             s_cursor_cid = 0u;
+        }
+
+        /* CTAP 2.1_PRE §6.8: isolate credentialMgmtPreview (0x41) pagination cursor per HID CID. */
+        if (s_txn.req_buf[0] == 0x41u) {
+            if (s_cm_cid != 0u && cid != s_cm_cid) {
+                blood_ctap2_cancel();
+                s_cm_cid = 0u;
+            }
+        } else {
+            s_cm_cid = 0u;
         }
 
         uint8_t rc = blood_ctap2_begin(s_txn.req_buf, s_txn.req_len);
@@ -466,6 +483,7 @@ void ctaphid_init(void) {
     s_rx_count = 0u;
     s_next_cid = 1u;
     s_cursor_cid = 0u;
+    s_cm_cid = 0u;
 }
 
 void ctaphid_on_usb_reset(void) {

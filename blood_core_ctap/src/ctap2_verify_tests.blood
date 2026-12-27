@@ -495,8 +495,543 @@ test "BKY1 legacy Flash state upgrades transparently to BKY2 without losing cred
         assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
         let (rc, n) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
         assert rc == CTAP2_OK && n > 0
-        // Persisted storage is now upgraded to BKY2 (2392 bytes)
+        // Persisted storage is now upgraded to BKY3 (3416 bytes)
         assert ms.with_mutex { m => m.storage_len } == STATE_BYTES
+    }
+}
+
+priv fn build_mc_with_cp_and_pin(
+    rp_id: [u8],
+    user_id: [u8],
+    user_name: [u8],
+    user_disp: [u8],
+    cdh: [u8],
+    rk: bool,
+    has_cp: bool,
+    cp_lvl: u64,
+    has_pin_auth: bool,
+    pin_auth: [u8],
+    mut out: [u8],
+) -> u64 {
+    let cbor: [u8; 511] = [0; 511]
+    let e: Encoder = Encoder.new(cbor)
+    let fields: u64 = 5 + (if has_cp { 1 } else { 0 }) + (if has_pin_auth { 2 } else { 0 })
+    let _ = try {
+        write_map_header(mut e, mut cbor, fields)?
+        write_uint(mut e, mut cbor, 1)?
+        write_bstr(mut e, mut cbor, cdh)?
+        write_uint(mut e, mut cbor, 2)?
+        write_map_header(mut e, mut cbor, 1)?
+        write_tstr(mut e, mut cbor, b"id")?
+        write_tstr(mut e, mut cbor, rp_id)?
+        write_uint(mut e, mut cbor, 3)?
+        write_map_header(mut e, mut cbor, 3)?
+        write_tstr(mut e, mut cbor, b"id")?
+        write_bstr(mut e, mut cbor, user_id)?
+        write_tstr(mut e, mut cbor, b"name")?
+        write_tstr(mut e, mut cbor, user_name)?
+        write_tstr(mut e, mut cbor, b"displayName")?
+        write_tstr(mut e, mut cbor, user_disp)?
+        write_uint(mut e, mut cbor, 4)?
+        write_array_header(mut e, mut cbor, 1)?
+        write_map_header(mut e, mut cbor, 2)?
+        write_tstr(mut e, mut cbor, b"alg")?
+        write_i64(mut e, mut cbor, -7)?
+        write_tstr(mut e, mut cbor, b"type")?
+        write_tstr(mut e, mut cbor, b"public-key")?
+        if has_cp {
+            write_uint(mut e, mut cbor, 6)?
+            write_map_header(mut e, mut cbor, 1)?
+            write_tstr(mut e, mut cbor, b"credProtect")?
+            write_uint(mut e, mut cbor, cp_lvl)?
+        }
+        write_uint(mut e, mut cbor, 7)?
+        write_map_header(mut e, mut cbor, 1)?
+        write_tstr(mut e, mut cbor, b"rk")?
+        write_bool(mut e, mut cbor, rk)?
+        if has_pin_auth {
+            write_uint(mut e, mut cbor, 8)?
+            write_bstr(mut e, mut cbor, pin_auth)?
+            write_uint(mut e, mut cbor, 9)?
+            write_uint(mut e, mut cbor, PIN_PROTOCOL_V1)?
+        }
+    }
+    out[0] = CMD_MAKE_CREDENTIAL
+    copy_range(mut out, 1, cbor, 0, e.written())
+    1 + e.written()
+}
+
+priv fn build_ga_allow_with_pin(
+    rp_id: [u8],
+    cdh: [u8],
+    allow_id: [u8],
+    has_pin_auth: bool,
+    pin_auth: [u8],
+    mut out: [u8],
+) -> u64 {
+    let cbor: [u8; 320] = [0; 320]
+    let e: Encoder = Encoder.new(cbor)
+    let fields: u64 = 3 + (if has_pin_auth { 2 } else { 0 })
+    let _ = try {
+        write_map_header(mut e, mut cbor, fields)?
+        write_uint(mut e, mut cbor, 1)?
+        write_tstr(mut e, mut cbor, rp_id)?
+        write_uint(mut e, mut cbor, 2)?
+        write_bstr(mut e, mut cbor, cdh)?
+        write_uint(mut e, mut cbor, 3)?
+        write_array_header(mut e, mut cbor, 1)?
+        write_map_header(mut e, mut cbor, 2)?
+        write_tstr(mut e, mut cbor, b"id")?
+        write_bstr(mut e, mut cbor, allow_id)?
+        write_tstr(mut e, mut cbor, b"type")?
+        write_tstr(mut e, mut cbor, b"public-key")?
+        if has_pin_auth {
+            write_uint(mut e, mut cbor, 6)?
+            write_bstr(mut e, mut cbor, pin_auth)?
+            write_uint(mut e, mut cbor, 7)?
+            write_uint(mut e, mut cbor, PIN_PROTOCOL_V1)?
+        }
+    }
+    out[0] = CMD_GET_ASSERTION
+    copy_range(mut out, 1, cbor, 0, e.written())
+    1 + e.written()
+}
+
+priv fn extract_mc_cred_id(mc_cbor: [u8], mut out_cid: [u8]) -> (u8, u64) {
+    let dm: Decoder = Decoder.new()
+    let r = try {
+        let _ = read_map_len(mut dm, mc_cbor)?
+        let _ = skip_item(mut dm, mc_cbor)?
+        let _ = skip_item(mut dm, mc_cbor)?
+        let _ = skip_item(mut dm, mc_cbor)?
+        read_bstr_span(mut dm, mc_cbor)?
+    }
+    let .Ok(ads) = r else { return (0, 0) }
+    copy_range(mut out_cid, 0, mc_cbor, ads.offset + 55, 32)
+    (mc_cbor[ads.offset + 32], ads.len)
+}
+
+priv fn run_cred_mgmt_simple(
+    mut tx: TxContext,
+    cmd_byte: u8,
+    sub: u64,
+    with_auth: bool,
+    pin_token: [u8],
+    mut resp: [u8],
+) -> (u8, u64) needs { CtapHal } {
+    let req: [u8; 128] = [0; 128]
+    req[0] = cmd_byte
+    let cbor: [u8; 127] = [0; 127]
+    let e: Encoder = Encoder.new(cbor)
+    let mac: [u8; 32] = [0; 32]
+    let msg: [u8; 1] = [sub.to_u8()]
+    if with_auth {
+        let _ = CtapHal.hmac_sha256(pin_token, msg, mut mac)
+    }
+    let fields: u64 = if with_auth { 3 } else { 1 }
+    let _ = try {
+        write_map_header(mut e, mut cbor, fields)?
+        write_uint(mut e, mut cbor, 1)?
+        write_uint(mut e, mut cbor, sub)?
+        if with_auth {
+            write_uint(mut e, mut cbor, 3)?
+            write_uint(mut e, mut cbor, PIN_PROTOCOL_V1)?
+            write_uint(mut e, mut cbor, 4)?
+            write_bstr(mut e, mut cbor, mac[0..16])?
+        }
+    }
+    copy_range(mut req, 1, cbor, 0, e.written())
+    let rc_b: u8 = ctap2_begin(mut tx, req[0..1 + e.written()])
+    if rc_b != STEP_PENDING_PROCESSING { return (rc_b, 0) }
+    ctap2_poll(mut tx, UP_PENDING, mut resp)
+}
+
+priv fn run_cred_mgmt_enum_creds(
+    mut tx: TxContext,
+    cmd_byte: u8,
+    rp_hash: [u8],
+    pin_token: [u8],
+    mut resp: [u8],
+) -> (u8, u64) needs { CtapHal } {
+    let sp: [u8; 64] = [0; 64]
+    let es: Encoder = Encoder.new(sp)
+    let _ = try {
+        write_map_header(mut es, mut sp, 1)?
+        write_uint(mut es, mut sp, 1)?
+        write_bstr(mut es, mut sp, rp_hash)?
+    }
+    let sp_len: u64 = es.written()
+    let mac_in: [u8; 65] = [0; 65]
+    mac_in[0] = CM_SUB_ENUM_CREDS_BEGIN.to_u8()
+    copy_range(mut mac_in, 1, sp, 0, sp_len)
+    let mac: [u8; 32] = [0; 32]
+    let _ = CtapHal.hmac_sha256(pin_token, mac_in[0..1 + sp_len], mut mac)
+
+    let req: [u8; 256] = [0; 256]
+    req[0] = cmd_byte
+    let cbor: [u8; 255] = [0; 255]
+    let e: Encoder = Encoder.new(cbor)
+    let _ = try {
+        write_map_header(mut e, mut cbor, 4)?
+        write_uint(mut e, mut cbor, 1)?
+        write_uint(mut e, mut cbor, CM_SUB_ENUM_CREDS_BEGIN)?
+        write_uint(mut e, mut cbor, 2)?
+        write_map_header(mut e, mut cbor, 1)?
+        write_uint(mut e, mut cbor, 1)?
+        write_bstr(mut e, mut cbor, rp_hash)?
+        write_uint(mut e, mut cbor, 3)?
+        write_uint(mut e, mut cbor, PIN_PROTOCOL_V1)?
+        write_uint(mut e, mut cbor, 4)?
+        write_bstr(mut e, mut cbor, mac[0..16])?
+    }
+    copy_range(mut req, 1, cbor, 0, e.written())
+    let rc_b: u8 = ctap2_begin(mut tx, req[0..1 + e.written()])
+    if rc_b != STEP_PENDING_PROCESSING { return (rc_b, 0) }
+    ctap2_poll(mut tx, UP_PENDING, mut resp)
+}
+
+priv fn run_cred_mgmt_delete(
+    mut tx: TxContext,
+    cmd_byte: u8,
+    cred_id: [u8],
+    pin_token: [u8],
+    mut resp: [u8],
+) -> (u8, u64) needs { CtapHal } {
+    let sp: [u8; 96] = [0; 96]
+    let es: Encoder = Encoder.new(sp)
+    let _ = try {
+        write_map_header(mut es, mut sp, 1)?
+        write_uint(mut es, mut sp, 2)?
+        write_map_header(mut es, mut sp, 2)?
+        write_tstr(mut es, mut sp, b"id")?
+        write_bstr(mut es, mut sp, cred_id)?
+        write_tstr(mut es, mut sp, b"type")?
+        write_tstr(mut es, mut sp, b"public-key")?
+    }
+    let sp_len: u64 = es.written()
+    let mac_in: [u8; 97] = [0; 97]
+    mac_in[0] = CM_SUB_DELETE_CRED.to_u8()
+    copy_range(mut mac_in, 1, sp, 0, sp_len)
+    let mac: [u8; 32] = [0; 32]
+    let _ = CtapHal.hmac_sha256(pin_token, mac_in[0..1 + sp_len], mut mac)
+
+    let req: [u8; 256] = [0; 256]
+    req[0] = cmd_byte
+    let cbor: [u8; 255] = [0; 255]
+    let e: Encoder = Encoder.new(cbor)
+    let _ = try {
+        write_map_header(mut e, mut cbor, 4)?
+        write_uint(mut e, mut cbor, 1)?
+        write_uint(mut e, mut cbor, CM_SUB_DELETE_CRED)?
+        write_uint(mut e, mut cbor, 2)?
+        write_map_header(mut e, mut cbor, 1)?
+        write_uint(mut e, mut cbor, 2)?
+        write_map_header(mut e, mut cbor, 2)?
+        write_tstr(mut e, mut cbor, b"id")?
+        write_bstr(mut e, mut cbor, cred_id)?
+        write_tstr(mut e, mut cbor, b"type")?
+        write_tstr(mut e, mut cbor, b"public-key")?
+        write_uint(mut e, mut cbor, 3)?
+        write_uint(mut e, mut cbor, PIN_PROTOCOL_V1)?
+        write_uint(mut e, mut cbor, 4)?
+        write_bstr(mut e, mut cbor, mac[0..16])?
+    }
+    copy_range(mut req, 1, cbor, 0, e.written())
+    let rc_b: u8 = ctap2_begin(mut tx, req[0..1 + e.written()])
+    if rc_b != STEP_PENDING_PROCESSING { return (rc_b, 0) }
+    ctap2_poll(mut tx, UP_PENDING, mut resp)
+}
+
+test "CTAP 2.1 credProtect levels 1/2/3 extension output and GetAssertion enforcement" {
+    let ms = Shared.new_mutex(MockHalState.new())
+    defer Shared.release_mutex(move ms)
+    let h = ms.share()
+    provide { CtapHal.Mock(move h) } {
+        let tx: TxContext = TxContext.new()
+        let req: [u8; 512] = [0; 512]
+        let resp: [u8; 512] = [0; 512]
+        let px: [u8; 32] = [0x15; 32]
+        let py: [u8; 32] = [0x26; 32]
+        let tok: [u8; 32] = [0; 32]
+        let cdh: [u8; 32] = [0x99; 32]
+
+        let (rc_sp, _) = run_set_pin(mut tx, b"1234", px, py, mut resp)
+        assert rc_sp == CTAP2_OK
+        assert run_get_pin_token(mut tx, b"1234", px, py, mut tok) == CTAP2_OK
+        let pa: [u8; 32] = [0; 32]
+        let _ = CtapHal.hmac_sha256(tok, cdh, mut pa)
+
+        // Invalid credProtect (0 or 4) rejected with INVALID_PARAMETER (0x02)
+        let n_bad0 = build_mc_with_cp_and_pin(b"cp.test", b"u0", b"u", b"U", cdh, true, true, 0, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_bad0]) == CTAP2_ERR_INVALID_PARAMETER
+        let n_bad4 = build_mc_with_cp_and_pin(b"cp.test", b"u0", b"u", b"U", cdh, true, true, 4, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_bad4]) == CTAP2_ERR_INVALID_PARAMETER
+
+        // Level 2 credential (userVerificationOptionalWithCredentialIDList)
+        let n_cp2 = build_mc_with_cp_and_pin(b"cp2.test", b"u2", b"bob", b"Bob", cdh, true, true, 2, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_cp2]) == STEP_PENDING_UP
+        let (rc2, l2) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc2 == CTAP2_OK
+        let cid2: [u8; 32] = [0; 32]
+        let (flags2, ad_len2) = extract_mc_cred_id(resp[0..l2], mut cid2)
+        // FLAG_ED (0x80) | FLAG_AT (0x40) | FLAG_UV (0x04) | FLAG_UP (0x01) = 0xC5
+        assert flags2 == 0xC5
+        assert ad_len2 == MAX_ATTESTED_AUTH_DATA_LEN
+
+        // Level 2: discoverable without UV -> NO_CREDENTIALS (0x2E)
+        let n_ga2_nouv = build_rk_ga_with_pin(b"cp2.test", cdh, false, b"", mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga2_nouv]) == STEP_PENDING_UP
+        let (rc2_no, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc2_no == CTAP2_ERR_NO_CREDENTIALS
+
+        // Level 2: allowList without UV -> OK
+        let n_ga2_allow = build_ga_allow_with_pin(b"cp2.test", cdh, cid2, false, b"", mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga2_allow]) == STEP_PENDING_UP
+        let (rc2_al, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc2_al == CTAP2_OK
+
+        // Level 2: discoverable WITH UV -> OK
+        let n_ga2_uv = build_rk_ga_with_pin(b"cp2.test", cdh, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga2_uv]) == STEP_PENDING_UP
+        let (rc2_uv, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc2_uv == CTAP2_OK
+
+        // Level 3 credential (userVerificationRequired)
+        let n_cp3 = build_mc_with_cp_and_pin(b"cp3.test", b"u3", b"eve", b"Eve", cdh, true, true, 3, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_cp3]) == STEP_PENDING_UP
+        let (rc3, l3) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc3 == CTAP2_OK
+        let cid3: [u8; 32] = [0; 32]
+        let (flags3, ad_len3) = extract_mc_cred_id(resp[0..l3], mut cid3)
+        assert flags3 == 0xC5 && ad_len3 == MAX_ATTESTED_AUTH_DATA_LEN
+
+        // Level 3: discoverable without UV -> NO_CREDENTIALS
+        let n_ga3_nouv = build_rk_ga_with_pin(b"cp3.test", cdh, false, b"", mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga3_nouv]) == STEP_PENDING_UP
+        let (rc3_no, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc3_no == CTAP2_ERR_NO_CREDENTIALS
+
+        // Level 3: allowList without UV -> STILL NO_CREDENTIALS
+        let n_ga3_al = build_ga_allow_with_pin(b"cp3.test", cdh, cid3, false, b"", mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga3_al]) == STEP_PENDING_UP
+        let (rc3_al, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc3_al == CTAP2_ERR_NO_CREDENTIALS
+
+        // Level 3: allowList WITH UV -> OK
+        let n_ga3_al_uv = build_ga_allow_with_pin(b"cp3.test", cdh, cid3, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga3_al_uv]) == STEP_PENDING_UP
+        let (rc3_al_uv, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc3_al_uv == CTAP2_OK
+
+        // Level 3: discoverable WITH UV -> OK
+        let n_ga3_uv = build_rk_ga_with_pin(b"cp3.test", cdh, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga3_uv]) == STEP_PENDING_UP
+        let (rc3_uv, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc3_uv == CTAP2_OK
+
+        // Level 3 excludeList privacy: when PIN is not set (no UV), excludeList MUST NOT reveal credProtect=3
+        assert ctap2_begin(mut tx, [CMD_RESET]) == STEP_PENDING_UP
+        let (rc_rst, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_rst == CTAP2_OK
+        let n_cp3_nopin = build_mc_with_cp_and_pin(b"cp3-ex.test", b"u3", b"eve", b"Eve", cdh, false, true, 3, false, b"", mut req)
+        assert ctap2_begin(mut tx, req[0..n_cp3_nopin]) == STEP_PENDING_UP
+        let (rc_e1, le1) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_e1 == CTAP2_OK
+        let cid_e3: [u8; 32] = [0; 32]
+        let _ = extract_mc_cred_id(resp[0..le1], mut cid_e3)
+        // MakeCredential without UV with excludeList=[cid_e3] must NOT return CREDENTIAL_EXCLUDED (0x19)
+        let n_ex_check = build_make_cred_req(b"cp3-ex.test", b"u4", cdh, -7, true, cid_e3, false, b"", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_ex_check]) == STEP_PENDING_UP
+        let (rc_ex, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_ex == CTAP2_OK
+    }
+}
+
+test "CTAP 2.1_PRE credentialMgmtPreview (0x41) metadata, enumerate RPs/creds, UTF-8 truncation, and delete" {
+    let ms = Shared.new_mutex(MockHalState.new())
+    defer Shared.release_mutex(move ms)
+    let h = ms.share()
+    provide { CtapHal.Mock(move h) } {
+        let tx: TxContext = TxContext.new()
+        let req: [u8; 512] = [0; 512]
+        let resp: [u8; 512] = [0; 512]
+        let px: [u8; 32] = [0x31; 32]
+        let py: [u8; 32] = [0x42; 32]
+        let tok: [u8; 32] = [0; 32]
+        let cdh: [u8; 32] = [0xAA; 32]
+
+        // Formal CTAP 2.1 0x0A is rejected (only FIDO_2_1_PRE 0x41 is advertised & served)
+        assert ctap2_begin(mut tx, [0x0A, 0xA1, 0x01, 0x01]) == CTAP2_ERR_INVALID_COMMAND
+
+        // Before PIN set -> PIN_NOT_SET (0x35)
+        let (rc_nopin, _) = run_cred_mgmt_simple(mut tx, CMD_CRED_MGMT_PRE, CM_SUB_GET_METADATA, false, tok, mut resp)
+        assert rc_nopin == CTAP2_ERR_PIN_NOT_SET
+
+        // Set PIN & obtain token
+        let (rc_sp, _) = run_set_pin(mut tx, b"1234", px, py, mut resp)
+        assert rc_sp == CTAP2_OK
+        assert run_get_pin_token(mut tx, b"1234", px, py, mut tok) == CTAP2_OK
+
+        // Missing pinAuth -> PIN_REQUIRED (0x36)
+        let (rc_noauth, _) = run_cred_mgmt_simple(mut tx, CMD_CRED_MGMT_PRE, CM_SUB_GET_METADATA, false, tok, mut resp)
+        assert rc_noauth == CTAP2_ERR_PIN_REQUIRED
+
+        let pa: [u8; 32] = [0; 32]
+        let _ = CtapHal.hmac_sha256(tok, cdh, mut pa)
+
+        // Create 3 RK creds across 2 RPs (including >64B multi-byte UTF-8 user.name) + 1 non-RK cred
+        let long_utf8: [u8; 66] = [0; 66]
+        for k in 0..22 {
+            long_utf8[k * 3] = 0xE4
+            long_utf8[k * 3 + 1] = 0xB8
+            long_utf8[k * 3 + 2] = 0xAD
+        }
+        let n1 = build_mc_with_cp_and_pin(b"rp-a.test", b"u1", long_utf8, b"Alice", cdh, true, true, 1, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n1]) == STEP_PENDING_UP
+        let (r1, l1) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert r1 == CTAP2_OK
+        let cid1: [u8; 32] = [0; 32]
+        let _ = extract_mc_cred_id(resp[0..l1], mut cid1)
+
+        let n2 = build_mc_with_cp_and_pin(b"rp-a.test", b"u2", b"bob", b"Bob", cdh, true, true, 2, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n2]) == STEP_PENDING_UP
+        let (r2, l2) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert r2 == CTAP2_OK
+        let cid2: [u8; 32] = [0; 32]
+        let _ = extract_mc_cred_id(resp[0..l2], mut cid2)
+
+        let n3 = build_mc_with_cp_and_pin(b"ssh:", b"openssh", b"user@mac", b"User", cdh, true, true, 3, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n3]) == STEP_PENDING_UP
+        let (r3, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert r3 == CTAP2_OK
+
+        let n4 = build_mc_with_cp_and_pin(b"nonrk.test", b"u4", b"n", b"N", cdh, false, false, 1, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n4]) == STEP_PENDING_UP
+        let (r4, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert r4 == CTAP2_OK
+
+        // 0x01 getCredsMetadata -> {1: 3, 2: 4}
+        let (rc_md, l_md) = run_cred_mgmt_simple(mut tx, CMD_CRED_MGMT_PRE, CM_SUB_GET_METADATA, true, tok, mut resp)
+        assert rc_md == CTAP2_OK && (try validate_canonical_full(resp[0..l_md])).is_ok()
+        let dmd: Decoder = Decoder.new()
+        assert (try read_map_len(mut dmd, resp[0..l_md])).ok() == .Some(2)
+        assert (try read_uint(mut dmd, resp[0..l_md])).ok() == .Some(1)
+        assert (try read_uint(mut dmd, resp[0..l_md])).ok() == .Some(3)
+        assert (try read_uint(mut dmd, resp[0..l_md])).ok() == .Some(2)
+        assert (try read_uint(mut dmd, resp[0..l_md])).ok() == .Some(4)
+
+        // 0x02 enumerateRPsBegin + 0x03 enumerateRPsGetNextRP -> 2 RPs then NOT_ALLOWED
+        let (rc_rp1, l_rp1) = run_cred_mgmt_simple(mut tx, CMD_CRED_MGMT_PRE, CM_SUB_ENUM_RPS_BEGIN, true, tok, mut resp)
+        assert rc_rp1 == CTAP2_OK && (try validate_canonical_full(resp[0..l_rp1])).is_ok()
+        let drp1: Decoder = Decoder.new()
+        assert (try read_map_len(mut drp1, resp[0..l_rp1])).ok() == .Some(3)
+        let (rc_rp2, l_rp2) = run_cred_mgmt_simple(mut tx, CMD_CRED_MGMT_PRE, CM_SUB_ENUM_RPS_NEXT, false, tok, mut resp)
+        assert rc_rp2 == CTAP2_OK && (try validate_canonical_full(resp[0..l_rp2])).is_ok()
+        let drp2: Decoder = Decoder.new()
+        assert (try read_map_len(mut drp2, resp[0..l_rp2])).ok() == .Some(2)
+        let (rc_rp3, _) = run_cred_mgmt_simple(mut tx, CMD_CRED_MGMT_PRE, CM_SUB_ENUM_RPS_NEXT, false, tok, mut resp)
+        assert rc_rp3 == CTAP2_ERR_NOT_ALLOWED
+
+        // 0x04 enumerateCredentialsBegin + 0x05 Next for "rp-a.test" (validates UTF-8-safe truncation of 66B UTF-8 name!)
+        let rpa_hash: [u8; 32] = [0; 32]
+        let _ = CtapHal.sha256(b"rp-a.test", mut rpa_hash)
+        let (rc_c1, l_c1) = run_cred_mgmt_enum_creds(mut tx, CMD_CRED_MGMT_PRE, rpa_hash, tok, mut resp)
+        assert rc_c1 == CTAP2_OK && (try validate_canonical_full(resp[0..l_c1])).is_ok()
+        let dc1: Decoder = Decoder.new()
+        assert (try read_map_len(mut dc1, resp[0..l_c1])).ok() == .Some(5)
+        let (rc_c2, l_c2) = run_cred_mgmt_simple(mut tx, CMD_CRED_MGMT_PRE, CM_SUB_ENUM_CREDS_NEXT, false, tok, mut resp)
+        assert rc_c2 == CTAP2_OK && (try validate_canonical_full(resp[0..l_c2])).is_ok()
+        let dc2: Decoder = Decoder.new()
+        assert (try read_map_len(mut dc2, resp[0..l_c2])).ok() == .Some(4)
+        let (rc_c3, _) = run_cred_mgmt_simple(mut tx, CMD_CRED_MGMT_PRE, CM_SUB_ENUM_CREDS_NEXT, false, tok, mut resp)
+        assert rc_c3 == CTAP2_ERR_NOT_ALLOWED
+
+        // 0x06 deleteCredential(cid1) -> OK; duplicate delete -> NO_CREDENTIALS; GetAssertion(cid1) -> NO_CREDENTIALS
+        let (rc_del, _) = run_cred_mgmt_delete(mut tx, CMD_CRED_MGMT_PRE, cid1, tok, mut resp)
+        assert rc_del == CTAP2_OK
+        let (rc_del2, _) = run_cred_mgmt_delete(mut tx, CMD_CRED_MGMT_PRE, cid1, tok, mut resp)
+        assert rc_del2 == CTAP2_ERR_NO_CREDENTIALS
+
+        let n_ga_del = build_ga_allow_with_pin(b"rp-a.test", cdh, cid1, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga_del]) == STEP_PENDING_UP
+        let (rc_dead, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_dead == CTAP2_ERR_NO_CREDENTIALS
+
+        // Surviving cred cid2 still works and metadata now shows {1: 2, 2: 5}
+        let n_ga_alive = build_ga_allow_with_pin(b"rp-a.test", cdh, cid2, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga_alive]) == STEP_PENDING_UP
+        let (rc_alive, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_alive == CTAP2_OK
+
+        let (rc_md2, l_md2) = run_cred_mgmt_simple(mut tx, CMD_CRED_MGMT_PRE, CM_SUB_GET_METADATA, true, tok, mut resp)
+        assert rc_md2 == CTAP2_OK
+        let dmd2: Decoder = Decoder.new()
+        assert (try read_map_len(mut dmd2, resp[0..l_md2])).ok() == .Some(2)
+        assert (try read_uint(mut dmd2, resp[0..l_md2])).ok() == .Some(1)
+        assert (try read_uint(mut dmd2, resp[0..l_md2])).ok() == .Some(2)
+        assert (try read_uint(mut dmd2, resp[0..l_md2])).ok() == .Some(2)
+        assert (try read_uint(mut dmd2, resp[0..l_md2])).ok() == .Some(5)
+    }
+}
+
+test "BKY2 Flash state upgrades transparently to BKY3 preserving PIN and credentials" {
+    let ms = Shared.new_mutex(MockHalState.new())
+    defer Shared.release_mutex(move ms)
+    let h = ms.share()
+    provide { CtapHal.Mock(move h) } {
+        let v2: [u8; 2392] = [0; 2392]
+        copy_range(mut v2, 0, STATE_MAGIC_V2, 0, 4)
+        write_le16(mut v2, 4, BKY2_VERSION)
+        write_le32(mut v2, 6, 9)
+        write_le32(mut v2, 10, 4)
+        write_le16(mut v2, 14, 1)
+        v2[16] = 1
+        v2[17] = 8
+        let ph: [u8; 32] = [0; 32]
+        let _ = CtapHal.sha256(b"4321", mut ph)
+        copy_range(mut v2, 20, ph, 0, 32)
+        let cid: [u8; 32] = [0xEF; 32]
+        let rp_h: [u8; 32] = [0; 32]
+        let _ = CtapHal.sha256(b"migrated.test", mut rp_h)
+        let privk: [u8; 32] = [0x77; 32]
+        copy_range(mut v2, 52, cid, 0, 32)
+        copy_range(mut v2, 84, rp_h, 0, 32)
+        copy_range(mut v2, 116, privk, 0, 32)
+        v2[52 + 96] = CRED_FLAG_RK
+        v2[52 + 97] = 2
+        v2[52 + 100] = 0x55
+        v2[52 + 101] = 0x01
+        let crc: u32 = crc32_ieee(v2[0..BKY2_CRC_OFFSET])
+        write_le32(mut v2, BKY2_CRC_OFFSET, crc)
+        ms.with_mutex { m =>
+            for i in 0..BKY2_BYTES { m.storage[i] = v2[i] }
+            m.storage_len = BKY2_BYTES
+        }
+
+        let tx: TxContext = TxContext.new()
+        let px: [u8; 32] = [0x11; 32]
+        let py: [u8; 32] = [0x22; 32]
+        let tok: [u8; 32] = [0; 32]
+        // Existing PIN works and persists upgraded BKY3 (3416 B)
+        assert run_get_pin_token(mut tx, b"4321", px, py, mut tok) == CTAP2_OK
+        assert ms.with_mutex { m => m.storage_len } == STATE_BYTES
+
+        // Existing RK credential still asserts cleanly after upgrade
+        let req: [u8; 256] = [0; 256]
+        let resp: [u8; 256] = [0; 256]
+        let cdh: [u8; 32] = [0x33; 32]
+        let pa: [u8; 32] = [0; 32]
+        let _ = CtapHal.hmac_sha256(tok, cdh, mut pa)
+        let n_ga = build_rk_ga_with_pin(b"migrated.test", cdh, true, pa[0..16], mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
+        let (rc, n) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc == CTAP2_OK && n > 0
+
+        // Migrated BKY2 RK counts toward metadata, is skipped by enumerateRPs (no plaintext rpId), and can be deleted by cred_id
+        let (rc_er, _) = run_cred_mgmt_simple(mut tx, CMD_CRED_MGMT_PRE, CM_SUB_ENUM_RPS_BEGIN, true, tok, mut resp)
+        assert rc_er == CTAP2_ERR_NO_CREDENTIALS
+        let (rc_del, _) = run_cred_mgmt_delete(mut tx, CMD_CRED_MGMT_PRE, cid, tok, mut resp)
+        assert rc_del == CTAP2_OK
     }
 }
 
@@ -840,6 +1375,7 @@ pub enum ConformAct {
     McStart
     GaStart
     NextAssert
+    DeleteCred
     Touch
     Cancel
     UsbReset
@@ -858,6 +1394,7 @@ impl verify.Named<ConformAct> for CtapConformModel {
             ConformAct.McStart => "mc_start"
             ConformAct.GaStart => "ga_start"
             ConformAct.NextAssert => "next_assert"
+            ConformAct.DeleteCred => "delete_cred"
             ConformAct.Touch => "touch"
             ConformAct.Cancel => "cancel"
             ConformAct.UsbReset => "usb_reset"
@@ -887,6 +1424,9 @@ impl verify.Model<ConformState, ConformAct> for CtapConformModel {
             }
             if s.token_live && s.consec < 3 && s.creds < 2 {
                 out.push(ConformAct.McStart)
+            }
+            if s.token_live && s.consec < 3 && s.creds > 0 {
+                out.push(ConformAct.DeleteCred)
             }
         }
         out.push(ConformAct.GaStart)
@@ -938,6 +1478,14 @@ impl verify.Model<ConformState, ConformAct> for CtapConformModel {
                 n.cursor = s.cursor - 1
                 .Some(n)
             }
+            ConformAct.DeleteCred => {
+                if s.phase != 0 || !s.pin_set || !s.token_live || s.consec >= 3 || s.creds == 0 {
+                    return .None
+                }
+                n.creds = s.creds - 1
+                n.cursor = 0
+                .Some(n)
+            }
             ConformAct.ResetStart => {
                 if s.phase != 0 { return .None }
                 n.phase = 3
@@ -986,7 +1534,7 @@ impl verify.Model<ConformState, ConformAct> for CtapConformModel {
 
 struct RealCtapSut {
     pub tx: TxContext
-    pub storage: [u8; 2392]
+    pub storage: [u8; 3416]
     pub storage_len: u64
     pub rng_counter: u64
     pub keygen_calls: u64
@@ -999,7 +1547,7 @@ impl verify.Sut<ConformState, ConformAct> for RealCtapSut {
     fn reset(mut sut: Self) {
         sut.tx = TxContext.new()
         sut.storage_len = 0
-        for i in 0..2392 { sut.storage[i] = 0 }
+        for i in 0..3416 { sut.storage[i] = 0 }
         sut.rng_counter = 1
         sut.keygen_calls = 0
         sut.sign_calls = 0
@@ -1060,6 +1608,16 @@ impl verify.Sut<ConformState, ConformAct> for RealCtapSut {
                     } else {
                         let (rc, _) = ctap2_poll(mut sut.tx, UP_PENDING, mut resp)
                         rc == CTAP2_OK
+                    }
+                }
+                ConformAct.DeleteCred => {
+                    let cid: [u8; 32] = [0; 32]
+                    if sut.storage_len == STATE_BYTES && read_le16(sut.storage, 14) > 0 {
+                        copy_range(mut cid, 0, sut.storage, cred_offset(0), 32)
+                        let (rc, _) = run_cred_mgmt_delete(mut sut.tx, CMD_CRED_MGMT_PRE, cid, sut.last_tok, mut resp)
+                        rc == CTAP2_OK
+                    } else {
+                        false
                     }
                 }
                 ConformAct.ResetStart => {
@@ -1127,7 +1685,7 @@ test "pkg/verify: Spec.try_conform proves real Blood CTAP2 code matches formal m
     assert explored.verdict is verify.Proof.Proved { .. }
     let sut = RealCtapSut {
         tx: TxContext.new(),
-        storage: [0; 2392],
+        storage: [0; 3416],
         storage_len: 0,
         rng_counter: 1,
         keygen_calls: 0,

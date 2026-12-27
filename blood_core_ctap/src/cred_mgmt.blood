@@ -1,0 +1,523 @@
+namespace bloodkey_ctap
+
+// ---------------------------------------------------------------------------
+// CTAP 2.1 Preview Credential Management (0x41)
+//   0x01 getCredsMetadata
+//   0x02 enumerateRPsBegin
+//   0x03 enumerateRPsGetNextRP
+//   0x04 enumerateCredentialsBegin
+//   0x05 enumerateCredentialsGetNextCredential
+//   0x06 deleteCredential
+// ---------------------------------------------------------------------------
+
+pub const CMD_CRED_MGMT_PRE: u8 = 0x41
+
+pub const CM_SUB_GET_METADATA: u64 = 1
+pub const CM_SUB_ENUM_RPS_BEGIN: u64 = 2
+pub const CM_SUB_ENUM_RPS_NEXT: u64 = 3
+pub const CM_SUB_ENUM_CREDS_BEGIN: u64 = 4
+pub const CM_SUB_ENUM_CREDS_NEXT: u64 = 5
+pub const CM_SUB_DELETE_CRED: u64 = 6
+
+pub const CM_MODE_NONE: u8 = 0
+pub const CM_MODE_RPS: u8 = 1
+pub const CM_MODE_CREDS: u8 = 2
+
+@derive(Copy, Eq, Show)
+struct CredMgmtParams {
+    sub_cmd: u64
+    has_sub_params: bool
+    sub_params_raw: Span
+    has_rp_hash: bool
+    rp_hash: Span
+    has_del_cred_id: bool
+    del_cred_id: Span
+    has_pin_proto: bool
+    pin_proto: u64
+    has_pin_auth: bool
+    pin_auth: Span
+}
+
+priv fn parse_cm_sub_params(
+    mut d: Decoder,
+    payload: [u8],
+) -> Result<(bool, Span, bool, Span), u8> {
+    let mlen_r = try read_map_len(mut d, payload)
+    let .Ok(mlen) = mlen_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+    let has_rp_hash: bool = false
+    let rp_hash: Span = Span { offset: 0, len: 0 }
+    let has_del_id: bool = false
+    let del_id: Span = Span { offset: 0, len: 0 }
+
+    for _ in 0..mlen {
+        let kr = try read_uint(mut d, payload)
+        let .Ok(k) = kr else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+        if k == 1 {
+            let sr = try read_bstr_span(mut d, payload)
+            let .Ok(s) = sr else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            if s.len != HASH_LEN { return .Err(CTAP2_ERR_INVALID_LENGTH) }
+            rp_hash = s
+            has_rp_hash = true
+        } else if k == 2 {
+            let dr = try parse_cred_descriptor(mut d, payload)
+            let .Ok(opt_s) = dr else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            let .Some(s) = opt_s else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            if s.len != CRED_ID_LEN { return .Err(CTAP2_ERR_INVALID_LENGTH) }
+            del_id = s
+            has_del_id = true
+        } else {
+            let sk = try skip_item(mut d, payload)
+            if sk is .Err(e) { return .Err(map_cbor_err(e)) }
+        }
+    }
+    .Ok((has_rp_hash, rp_hash, has_del_id, del_id))
+}
+
+pub fn parse_cred_mgmt_request(payload: [u8]) -> Result<CredMgmtParams, u8> {
+    if payload.len() == 0 { return .Err(CTAP2_ERR_MISSING_PARAMETER) }
+    let v = try validate_canonical_full(payload)
+    if v is .Err(e) { return .Err(map_cbor_err(e)) }
+
+    let d: Decoder = Decoder.new()
+    let mlen_r = try read_map_len(mut d, payload)
+    let .Ok(mlen) = mlen_r else { return .Err(CTAP2_ERR_INVALID_CBOR) }
+
+    let has_sub: bool = false
+    let sub_cmd: u64 = 0
+    let has_sub_params: bool = false
+    let sub_params_raw: Span = Span { offset: 0, len: 0 }
+    let has_rp_hash: bool = false
+    let rp_hash: Span = Span { offset: 0, len: 0 }
+    let has_del_cred_id: bool = false
+    let del_cred_id: Span = Span { offset: 0, len: 0 }
+    let has_pin_proto: bool = false
+    let pin_proto: u64 = 0
+    let has_pin_auth: bool = false
+    let pin_auth: Span = Span { offset: 0, len: 0 }
+
+    for _ in 0..mlen {
+        let kr = try read_uint(mut d, payload)
+        let .Ok(k) = kr else { return .Err(CTAP2_ERR_INVALID_CBOR) }
+        if k == 1 {
+            let sr = try read_uint(mut d, payload)
+            let .Ok(s) = sr else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            sub_cmd = s
+            has_sub = true
+        } else if k == 2 {
+            let start_pos: u64 = d.pos
+            let pr = parse_cm_sub_params(mut d, payload)
+            let .Ok((hr, rh, hd, di)) = pr else {
+                let .Err(code) = pr else { return .Err(CTAP2_ERR_OTHER) }
+                return .Err(code)
+            }
+            sub_params_raw = Span { offset: start_pos, len: d.pos - start_pos }
+            has_sub_params = true
+            has_rp_hash = hr
+            rp_hash = rh
+            has_del_cred_id = hd
+            del_cred_id = di
+        } else if k == 3 {
+            let pr = try read_uint(mut d, payload)
+            let .Ok(p) = pr else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            pin_proto = p
+            has_pin_proto = true
+        } else if k == 4 {
+            let sr = try read_bstr_span(mut d, payload)
+            let .Ok(s) = sr else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
+            pin_auth = s
+            has_pin_auth = true
+        } else {
+            let sk = try skip_item(mut d, payload)
+            if sk is .Err(e) { return .Err(map_cbor_err(e)) }
+        }
+    }
+
+    if !has_sub {
+        return .Err(CTAP2_ERR_MISSING_PARAMETER)
+    }
+    if has_pin_proto && pin_proto != PIN_PROTOCOL_V1 {
+        return .Err(CTAP2_ERR_INVALID_PARAMETER)
+    }
+    .Ok(CredMgmtParams {
+        sub_cmd,
+        has_sub_params,
+        sub_params_raw,
+        has_rp_hash,
+        rp_hash,
+        has_del_cred_id,
+        del_cred_id,
+        has_pin_proto,
+        pin_proto,
+        has_pin_auth,
+        pin_auth,
+    })
+}
+
+priv fn verify_cm_pin_auth(
+    mut tx: TxContext,
+    pin_set: bool,
+    payload: [u8],
+    p: CredMgmtParams,
+) -> u8 needs { CtapHal } {
+    if !pin_set {
+        return CTAP2_ERR_PIN_NOT_SET
+    }
+    if !p.has_pin_auth {
+        return CTAP2_ERR_PIN_REQUIRED
+    }
+    if !p.has_pin_proto {
+        return CTAP2_ERR_MISSING_PARAMETER
+    }
+    if tx.consec_auth_fails >= PIN_MAX_CONSEC_FAILS || tx.consec_pin_fails >= PIN_MAX_CONSEC_FAILS {
+        return CTAP2_ERR_PIN_AUTH_BLOCKED
+    }
+    if p.pin_auth.len != PIN_AUTH_LEN || tx.token_init != 1 {
+        tx.consec_auth_fails += 1
+        return if tx.consec_auth_fails >= PIN_MAX_CONSEC_FAILS {
+            CTAP2_ERR_PIN_AUTH_BLOCKED
+        } else {
+            CTAP2_ERR_PIN_AUTH_INVALID
+        }
+    }
+
+    let hmac_in: [u8; 257] = [0; 257]
+    hmac_in[0] = p.sub_cmd.to_u8()
+    let total_len: u64 = 1
+    if p.has_sub_params {
+        if p.sub_params_raw.len > 256 {
+            return CTAP2_ERR_INVALID_LENGTH
+        }
+        copy_range(mut hmac_in, 1, payload, p.sub_params_raw.offset, p.sub_params_raw.len)
+        total_len += p.sub_params_raw.len
+    }
+
+    let mac: [u8; 32] = [0; 32]
+    if !CtapHal.hmac_sha256(tx.pin_token, hmac_in[0..total_len], mut mac) {
+        return CTAP2_ERR_OTHER
+    }
+    let ok: bool = ct_eq_range(mac, 0, payload, p.pin_auth.offset, PIN_AUTH_LEN)
+    zero_bytes(mut mac)
+    if !ok {
+        tx.consec_auth_fails += 1
+        return if tx.consec_auth_fails >= PIN_MAX_CONSEC_FAILS {
+            CTAP2_ERR_PIN_AUTH_BLOCKED
+        } else {
+            CTAP2_ERR_PIN_AUTH_INVALID
+        }
+    }
+    tx.consec_auth_fails = 0
+    CTAP2_OK
+}
+
+priv fn encode_cm_rp_entry(
+    state: [u8],
+    slot_idx: u64,
+    total_rps: u64,
+    mut resp: [u8],
+) -> (u8, u64) {
+    let off: u64 = cred_offset(slot_idx)
+    let rp_len: u64 = state[off + 164].to_u64()
+    let map_len: u64 = if total_rps > 0 { 3 } else { 2 }
+    let e: Encoder = Encoder.new(resp)
+    let er = try {
+        write_map_header(mut e, mut resp, map_len)?
+        // 3: rp = {"id": rp_id}
+        write_uint(mut e, mut resp, 3)?
+        write_map_header(mut e, mut resp, 1)?
+        write_tstr(mut e, mut resp, b"id")?
+        write_tstr(mut e, mut resp, state[off + 360..off + 360 + rp_len])?
+        // 4: rpIDHash (32 B)
+        write_uint(mut e, mut resp, 4)?
+        write_bstr(mut e, mut resp, state[off + 32..off + 64])?
+        // 5: totalRPs (only on enumerateRPsBegin)
+        if total_rps > 0 {
+            write_uint(mut e, mut resp, 5)?
+            write_uint(mut e, mut resp, total_rps)?
+        }
+    }
+    if er is .Err(_) { return (CTAP2_ERR_OTHER, 0) }
+    (CTAP2_OK, e.written())
+}
+
+priv fn encode_cm_cred_entry(
+    state: [u8],
+    slot_idx: u64,
+    total_creds: u64,
+    mut resp: [u8],
+) -> (u8, u64) {
+    let off: u64 = cred_offset(slot_idx)
+    let uid_len: u64 = state[off + 161].to_u64()
+    let uname_len: u64 = state[off + 162].to_u64()
+    let udisp_len: u64 = state[off + 163].to_u64()
+    let cp_lvl: u64 = cred_protect_level(state[off + 160]).to_u64()
+    let map_len: u64 = if total_creds > 0 { 5 } else { 4 }
+
+    let e: Encoder = Encoder.new(resp)
+    let er = try {
+        write_map_header(mut e, mut resp, map_len)?
+        // 6: user = {"id": ..., "name": ..., "displayName": ...}
+        write_uint(mut e, mut resp, 6)?
+        let ufields: u64 = 1
+            + (if uname_len > 0 { 1 } else { 0 })
+            + (if udisp_len > 0 { 1 } else { 0 })
+        write_map_header(mut e, mut resp, ufields)?
+        write_tstr(mut e, mut resp, b"id")?
+        write_bstr(mut e, mut resp, state[off + 168..off + 168 + uid_len])?
+        if uname_len > 0 {
+            write_tstr(mut e, mut resp, b"name")?
+            write_tstr(mut e, mut resp, state[off + 232..off + 232 + uname_len])?
+        }
+        if udisp_len > 0 {
+            write_tstr(mut e, mut resp, b"displayName")?
+            write_tstr(mut e, mut resp, state[off + 296..off + 296 + udisp_len])?
+        }
+        // 7: credentialID = {"id": cred_id, "type": "public-key"}
+        write_uint(mut e, mut resp, 7)?
+        write_map_header(mut e, mut resp, 2)?
+        write_tstr(mut e, mut resp, b"id")?
+        write_bstr(mut e, mut resp, state[off..off + CRED_ID_LEN])?
+        write_tstr(mut e, mut resp, b"type")?
+        write_tstr(mut e, mut resp, b"public-key")?
+        // 8: publicKey (COSE_Key EC2 P-256 ES256)
+        write_uint(mut e, mut resp, 8)?
+        write_map_header(mut e, mut resp, 5)?
+        write_uint(mut e, mut resp, 1)?
+        write_uint(mut e, mut resp, COSE_KTY_EC2)?
+        write_uint(mut e, mut resp, 3)?
+        write_i64(mut e, mut resp, COSE_ALG_ES256)?
+        write_i64(mut e, mut resp, -1)?
+        write_uint(mut e, mut resp, COSE_CRV_P256)?
+        write_i64(mut e, mut resp, -2)?
+        write_bstr(mut e, mut resp, state[off + 96..off + 128])?
+        write_i64(mut e, mut resp, -3)?
+        write_bstr(mut e, mut resp, state[off + 128..off + 160])?
+        // 9: totalCredentials (only on enumerateCredentialsBegin)
+        if total_creds > 0 {
+            write_uint(mut e, mut resp, 9)?
+            write_uint(mut e, mut resp, total_creds)?
+        }
+        // 10: credProtect
+        write_uint(mut e, mut resp, 10)?
+        write_uint(mut e, mut resp, cp_lvl)?
+    }
+    if er is .Err(_) { return (CTAP2_ERR_OTHER, 0) }
+    (CTAP2_OK, e.written())
+}
+
+pub fn execute_cred_mgmt(
+    mut tx: TxContext,
+    payload: [u8],
+    mut resp: [u8],
+) -> (u8, u64) needs { CtapHal } {
+    let parsed = parse_cred_mgmt_request(payload)
+    let .Ok(p) = parsed else {
+        let .Err(code) = parsed else { return (CTAP2_ERR_OTHER, 0) }
+        return (code, 0)
+    }
+
+    let state: [u8; 3416] = [0; 3416]
+    if !load_verified_state(mut state) {
+        return (CTAP2_ERR_OTHER, 0)
+    }
+    let pin_set: bool = state[16] == 1
+    let total_stored: u64 = read_le16(state, 14).to_u64()
+
+    if p.sub_cmd == CM_SUB_GET_METADATA {
+        clear_cm_cursor(mut tx)
+        let rc_auth: u8 = verify_cm_pin_auth(mut tx, pin_set, payload, p)
+        if rc_auth != CTAP2_OK {
+            zero_bytes(mut state)
+            return (rc_auth, 0)
+        }
+        let rk_count: u64 = 0
+        for i in 0..total_stored {
+            let off: u64 = cred_offset(i)
+            if (state[off + 160] & CRED_FLAG_RK) != 0 {
+                rk_count += 1
+            }
+        }
+        let remaining: u64 = if total_stored <= MAX_CREDS { MAX_CREDS - total_stored } else { 0 }
+        zero_bytes(mut state)
+        let e: Encoder = Encoder.new(resp)
+        let er = try {
+            write_map_header(mut e, mut resp, 2)?
+            write_uint(mut e, mut resp, 1)?
+            write_uint(mut e, mut resp, rk_count)?
+            write_uint(mut e, mut resp, 2)?
+            write_uint(mut e, mut resp, remaining)?
+        }
+        if er is .Err(_) { return (CTAP2_ERR_OTHER, 0) }
+        return (CTAP2_OK, e.written())
+    }
+
+    if p.sub_cmd == CM_SUB_ENUM_RPS_BEGIN {
+        clear_cm_cursor(mut tx)
+        let rc_auth: u8 = verify_cm_pin_auth(mut tx, pin_set, payload, p)
+        if rc_auth != CTAP2_OK {
+            zero_bytes(mut state)
+            return (rc_auth, 0)
+        }
+        let rp_slots: [u8; 8] = [0; 8]
+        let rp_total: u64 = 0
+        let rev: u64 = total_stored
+        while rev > 0 {
+            let idx: u64 = rev - 1
+            let off: u64 = cred_offset(idx)
+            let is_rk: bool = (state[off + 160] & CRED_FLAG_RK) != 0
+            let has_rp: bool = state[off + 164] > 0
+            if is_rk && has_rp {
+                let dup: bool = false
+                for j in 0..rp_total {
+                    let joff: u64 = cred_offset(rp_slots[j].to_u64())
+                    if bytes_eq_range(state, off + 32, state, joff + 32, HASH_LEN) {
+                        dup = true
+                    }
+                }
+                if !dup && rp_total < MAX_CREDS {
+                    rp_slots[rp_total] = idx.to_u8()
+                    rp_total += 1
+                }
+            }
+            rev -= 1
+        }
+        if rp_total == 0 {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_NO_CREDENTIALS, 0)
+        }
+        let res = encode_cm_rp_entry(state, rp_slots[0].to_u64(), rp_total, mut resp)
+        zero_bytes(mut state)
+        if res.0 == CTAP2_OK && rp_total > 1 {
+            tx.cm_mode = CM_MODE_RPS
+            tx.cm_total = rp_total.to_u8()
+            tx.cm_next = 1
+            copy_range(mut tx.cm_slots, 0, rp_slots, 0, MAX_CREDS)
+        }
+        return res
+    }
+
+    if p.sub_cmd == CM_SUB_ENUM_RPS_NEXT {
+        if tx.cm_mode != CM_MODE_RPS || tx.cm_next >= tx.cm_total || tx.token_init != 1 {
+            clear_cm_cursor(mut tx)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_NOT_ALLOWED, 0)
+        }
+        let slot: u64 = tx.cm_slots[tx.cm_next.to_u64()].to_u64()
+        let res = encode_cm_rp_entry(state, slot, 0, mut resp)
+        zero_bytes(mut state)
+        if res.0 == CTAP2_OK {
+            tx.cm_next += 1
+            if tx.cm_next >= tx.cm_total {
+                clear_cm_cursor(mut tx)
+            }
+        } else {
+            clear_cm_cursor(mut tx)
+        }
+        return res
+    }
+
+    if p.sub_cmd == CM_SUB_ENUM_CREDS_BEGIN {
+        clear_cm_cursor(mut tx)
+        let rc_auth: u8 = verify_cm_pin_auth(mut tx, pin_set, payload, p)
+        if rc_auth != CTAP2_OK {
+            zero_bytes(mut state)
+            return (rc_auth, 0)
+        }
+        if !p.has_rp_hash {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_MISSING_PARAMETER, 0)
+        }
+        let c_slots: [u8; 8] = [0; 8]
+        let c_total: u64 = 0
+        let rev: u64 = total_stored
+        while rev > 0 {
+            let idx: u64 = rev - 1
+            let off: u64 = cred_offset(idx)
+            let is_rk: bool = (state[off + 160] & CRED_FLAG_RK) != 0
+            let has_pk: bool = (state[off + 160] & CRED_FLAG_HAS_PUBKEY) != 0
+            if is_rk && has_pk && bytes_eq_range(state, off + 32, payload, p.rp_hash.offset, HASH_LEN) {
+                if c_total < MAX_CREDS {
+                    c_slots[c_total] = idx.to_u8()
+                    c_total += 1
+                }
+            }
+            rev -= 1
+        }
+        if c_total == 0 {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_NO_CREDENTIALS, 0)
+        }
+        let res = encode_cm_cred_entry(state, c_slots[0].to_u64(), c_total, mut resp)
+        zero_bytes(mut state)
+        if res.0 == CTAP2_OK && c_total > 1 {
+            tx.cm_mode = CM_MODE_CREDS
+            tx.cm_total = c_total.to_u8()
+            tx.cm_next = 1
+            copy_range(mut tx.cm_slots, 0, c_slots, 0, MAX_CREDS)
+        }
+        return res
+    }
+
+    if p.sub_cmd == CM_SUB_ENUM_CREDS_NEXT {
+        if tx.cm_mode != CM_MODE_CREDS || tx.cm_next >= tx.cm_total || tx.token_init != 1 {
+            clear_cm_cursor(mut tx)
+            zero_bytes(mut state)
+            return (CTAP2_ERR_NOT_ALLOWED, 0)
+        }
+        let slot: u64 = tx.cm_slots[tx.cm_next.to_u64()].to_u64()
+        let res = encode_cm_cred_entry(state, slot, 0, mut resp)
+        zero_bytes(mut state)
+        if res.0 == CTAP2_OK {
+            tx.cm_next += 1
+            if tx.cm_next >= tx.cm_total {
+                clear_cm_cursor(mut tx)
+            }
+        } else {
+            clear_cm_cursor(mut tx)
+        }
+        return res
+    }
+
+    if p.sub_cmd == CM_SUB_DELETE_CRED {
+        clear_cm_cursor(mut tx)
+        let rc_auth: u8 = verify_cm_pin_auth(mut tx, pin_set, payload, p)
+        if rc_auth != CTAP2_OK {
+            zero_bytes(mut state)
+            return (rc_auth, 0)
+        }
+        if !p.has_del_cred_id {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_MISSING_PARAMETER, 0)
+        }
+        let found_idx: Option<u64> = .None
+        for i in 0..total_stored {
+            let off: u64 = cred_offset(i)
+            if bytes_eq_range(state, off, payload, p.del_cred_id.offset, CRED_ID_LEN) {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found_idx else {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_NO_CREDENTIALS, 0)
+        }
+        let gen: u32 = read_le32(state, 6)
+        if gen == 0xFFFF_FFFF {
+            zero_bytes(mut state)
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        remove_cred_slot(mut state, idx)
+        write_le32(mut state, 6, gen + 1)
+        finalize_state_crc(mut state)
+        // Use reset_state so old Flash slot is wiped and deleted credential cannot resurrect
+        let saved: bool = CtapHal.reset_state(state)
+        zero_bytes(mut state)
+        if !saved {
+            return (CTAP2_ERR_OTHER, 0)
+        }
+        return (CTAP2_OK, 0)
+    }
+
+    clear_cm_cursor(mut tx)
+    zero_bytes(mut state)
+    (CTAP2_ERR_INVALID_PARAMETER, 0)
+}

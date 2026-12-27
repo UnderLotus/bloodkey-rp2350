@@ -11,12 +11,14 @@ pub const COORD_LEN: u64 = 32
 pub const PUB_KEY_LEN: u64 = 64
 pub const AAGUID_LEN: u64 = 16
 pub const MAX_RP_ID_LEN: u64 = 128
+pub const MAX_STORED_RP_ID_LEN: u64 = 60
 pub const MAX_USER_ID_LEN: u64 = 64
 pub const MAX_USER_NAME_LEN: u64 = 64
 pub const MAX_USER_DISP_LEN: u64 = 64
 pub const MAX_DER_SIG_LEN: u64 = 72
 pub const ASSERTION_AUTH_DATA_LEN: u64 = 37
 pub const ATTESTED_AUTH_DATA_LEN: u64 = 164
+pub const MAX_ATTESTED_AUTH_DATA_LEN: u64 = 178
 
 // CTAP2 commands
 pub const CMD_MAKE_CREDENTIAL: u8 = 0x01
@@ -67,9 +69,16 @@ pub const UP_ERROR: u8 = 4
 pub const FLAG_UP: u8 = 0x01
 pub const FLAG_UV: u8 = 0x04
 pub const FLAG_AT: u8 = 0x40
+pub const FLAG_ED: u8 = 0x80
 
-// Credential flags
+// Credential flags (bit0=RK, bits1..2=credProtect 1..3, bit3=HAS_PUBKEY)
 pub const CRED_FLAG_RK: u8 = 0x01
+pub const CRED_FLAG_HAS_PUBKEY: u8 = 0x08
+
+// CTAP 2.1 credProtect policy levels
+pub const CRED_PROTECT_OPTIONAL: u8 = 1
+pub const CRED_PROTECT_OPTIONAL_WITH_LIST: u8 = 2
+pub const CRED_PROTECT_REQUIRED: u8 = 3
 
 // UV verification modes latched in TxContext
 pub const UV_MODE_NONE: u8 = 0
@@ -107,25 +116,31 @@ pub const PHASE_IDLE: u8 = 0
 pub const PHASE_PENDING_PROCESSING: u8 = 1
 pub const PHASE_PENDING_UP: u8 = 2
 
-// Legacy BKY1 wire format (read-only migration on load)
+// Legacy BKY1/BKY2 wire formats (read-only migration on load)
 const BKY1_VERSION: u16 = 1
 const BKY1_HEADER_LEN: u64 = 16
 const BKY1_CRED_LEN: u64 = 96
 const BKY1_CRC_OFFSET: u64 = 784
 const BKY1_BYTES: u64 = 788
 
-// State wire format ("BKY2", explicit little-endian, 2392 B <= 3820 B Flash payload)
-pub const STATE_VERSION: u16 = 2
-pub const STATE_HEADER_LEN: u64 = 52
-pub const CRED_RECORD_LEN: u64 = 292
-pub const STATE_CRC_OFFSET: u64 = 2388
-pub const STATE_BYTES: u64 = 2392
+pub const BKY2_VERSION: u16 = 2
+pub const BKY2_CRED_LEN: u64 = 292
+pub const BKY2_CRC_OFFSET: u64 = 2388
+pub const BKY2_BYTES: u64 = 2392
 
-// Transaction + PinSession + AssertCursor wire format (1248 B <= 1536 B C SRAM buffer)
+// State wire format ("BKY3", explicit little-endian, 3416 B <= 3820 B Flash payload)
+pub const STATE_VERSION: u16 = 3
+pub const STATE_HEADER_LEN: u64 = 52
+pub const CRED_RECORD_LEN: u64 = 420
+pub const STATE_CRC_OFFSET: u64 = 3412
+pub const STATE_BYTES: u64 = 3416
+
+// Transaction + PinSession + AssertCursor + CredMgmtCursor wire format (1260 B <= 1536 B C SRAM buffer)
 pub const TX_HEADER_LEN: u64 = 12
 pub const TX_PIN_OFFSET: u64 = 1036
 pub const TX_CURSOR_OFFSET: u64 = 1168
-pub const TX_WIRE_BYTES: u64 = 1248
+pub const TX_CM_OFFSET: u64 = 1248
+pub const TX_WIRE_BYTES: u64 = 1260
 
 // Fixed 16-byte AAGUID: "BLOODKEYRP2350\0\x01"
 const AAGUID: [u8; 16] = [
@@ -134,7 +149,8 @@ const AAGUID: [u8; 16] = [
 ]
 
 pub const STATE_MAGIC_V1: [u8; 4] = ['B', 'K', 'Y', '1']
-const STATE_MAGIC_V2: [u8; 4] = ['B', 'K', 'Y', '2']
+pub const STATE_MAGIC_V2: [u8; 4] = ['B', 'K', 'Y', '2']
+const STATE_MAGIC_V3: [u8; 4] = ['B', 'K', 'Y', '3']
 
 /// Sealed linear authorization token proving a fresh user-presence rising edge
 /// occurred for the active transaction ID. Cannot be copied, dropped unused,
@@ -315,6 +331,13 @@ pub struct TxContext {
     pub cursor_rp_hash: [u8; 32]
     pub cursor_cdh: [u8; 32]
     pub cursor_slots: [u8; 8]
+
+    // Volatile CredentialManagement cursor (cleared on non-0x0A/0x41 cmd, cancel, USB reset, Reset)
+    pub cm_mode: u8
+    pub cm_total: u8
+    pub cm_next: u8
+    pub cm_pad: u8
+    pub cm_slots: [u8; 8]
 }
 
 pub fn TxContext.new() -> TxContext {
@@ -341,6 +364,11 @@ pub fn TxContext.new() -> TxContext {
         cursor_rp_hash: [0; 32],
         cursor_cdh: [0; 32],
         cursor_slots: [0; 8],
+        cm_mode: 0,
+        cm_total: 0,
+        cm_next: 0,
+        cm_pad: 0,
+        cm_slots: [0; 8],
     }
 }
 
@@ -367,6 +395,16 @@ priv fn clear_cursor(mut tx: TxContext) {
     }
     for i in 0..8 {
         tx.cursor_slots[i] = 0
+    }
+}
+
+pub fn clear_cm_cursor(mut tx: TxContext) {
+    tx.cm_mode = 0
+    tx.cm_total = 0
+    tx.cm_next = 0
+    tx.cm_pad = 0
+    for i in 0..8 {
+        tx.cm_slots[i] = 0
     }
 }
 
@@ -405,7 +443,7 @@ priv fn elapsed_ms(now_ms: u32, start_ms: u32) -> u32 {
     now_ms - start_ms
 }
 
-priv fn zero_bytes(mut buf: [u8]) {
+pub fn zero_bytes(mut buf: [u8]) {
     for i in 0..buf.len() {
         buf[i] = 0
     }
@@ -417,7 +455,7 @@ pub fn copy_range(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, len: u64
     }
 }
 
-priv fn bytes_eq_range(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
+pub fn bytes_eq_range(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
     for i in 0..len {
         if a[a_off + i] != b[b_off + i] { return false }
     }
@@ -425,12 +463,38 @@ priv fn bytes_eq_range(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bo
 }
 
 /// Constant-time equality over fixed-length secret slices (PIN hashes, HMAC tags).
-priv fn ct_eq_range(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
+pub fn ct_eq_range(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
     let diff: u8 = 0
     for i in 0..len {
         diff |= a[a_off + i] ^ b[b_off + i]
     }
     diff == 0
+}
+
+pub fn cred_protect_level(cred_flags: u8) -> u8 {
+    let raw: u8 = (cred_flags >> 1) & 0x03
+    if raw == 0 { CRED_PROTECT_OPTIONAL } else { raw }
+}
+
+pub fn cred_protect_allows(cred_flags: u8, has_allow_list: bool, uv_ok: bool) -> bool {
+    let lvl: u8 = cred_protect_level(cred_flags)
+    if lvl <= CRED_PROTECT_OPTIONAL {
+        true
+    } else if lvl == CRED_PROTECT_OPTIONAL_WITH_LIST {
+        has_allow_list || uv_ok
+    } else {
+        uv_ok
+    }
+}
+
+/// Truncates a validated UTF-8 byte slice to at most `max_len` bytes on a code-point boundary.
+priv fn utf8_truncate_len(buf: [u8], off: u64, len: u64, max_len: u64) -> u64 {
+    if len <= max_len { return len }
+    let n: u64 = max_len
+    while n > 0 && (buf[off + n] & 0xC0) == 0x80 {
+        n -= 1
+    }
+    n
 }
 
 pub fn read_le16(buf: [u8], off: u64) -> u16 {
@@ -487,7 +551,7 @@ pub fn crc32_ieee(data: [u8]) -> u32 {
 
 priv fn init_empty_state(mut state: [u8], generation: u32) {
     zero_bytes(mut state)
-    copy_range(mut state, 0, STATE_MAGIC_V2, 0, 4)
+    copy_range(mut state, 0, STATE_MAGIC_V3, 0, 4)
     write_le16(mut state, 4, STATE_VERSION)
     write_le32(mut state, 6, generation)
     write_le32(mut state, 10, 0)
@@ -497,7 +561,7 @@ priv fn init_empty_state(mut state: [u8], generation: u32) {
     finalize_state_crc(mut state)
 }
 
-priv fn finalize_state_crc(mut state: [u8]) {
+pub fn finalize_state_crc(mut state: [u8]) {
     let crc: u32 = crc32_ieee(state[0..STATE_CRC_OFFSET])
     write_le32(mut state, STATE_CRC_OFFSET, crc)
 }
@@ -513,9 +577,28 @@ priv fn validate_bky1_buf(buf: [u8]) -> bool {
     stored_crc == computed_crc
 }
 
+priv fn validate_bky2_buf(buf: [u8]) -> bool {
+    if buf.len() != BKY2_BYTES { return false }
+    if !bytes_eq_range(buf, 0, STATE_MAGIC_V2, 0, 4) { return false }
+    if read_le16(buf, 4) != BKY2_VERSION { return false }
+    let cred_count: u64 = read_le16(buf, 14).to_u64()
+    if cred_count > MAX_CREDS { return false }
+    if buf[16] > 1 { return false }
+    if buf[17] > PIN_MAX_RETRIES { return false }
+    for i in 0..cred_count {
+        let off: u64 = STATE_HEADER_LEN + i * BKY2_CRED_LEN
+        if buf[off + 97].to_u64() > MAX_USER_ID_LEN { return false }
+        if buf[off + 98].to_u64() > MAX_USER_NAME_LEN { return false }
+        if buf[off + 99].to_u64() > MAX_USER_DISP_LEN { return false }
+    }
+    let stored_crc: u32 = read_le32(buf, BKY2_CRC_OFFSET)
+    let computed_crc: u32 = crc32_ieee(buf[0..BKY2_CRC_OFFSET])
+    stored_crc == computed_crc
+}
+
 priv fn validate_state_buf(state: [u8]) -> bool {
     if state.len() != STATE_BYTES { return false }
-    if !bytes_eq_range(state, 0, STATE_MAGIC_V2, 0, 4) { return false }
+    if !bytes_eq_range(state, 0, STATE_MAGIC_V3, 0, 4) { return false }
     if read_le16(state, 4) != STATE_VERSION { return false }
     let cred_count: u64 = read_le16(state, 14).to_u64()
     if cred_count > MAX_CREDS { return false }
@@ -523,17 +606,18 @@ priv fn validate_state_buf(state: [u8]) -> bool {
     if state[17] > PIN_MAX_RETRIES { return false }
     for i in 0..cred_count {
         let off: u64 = cred_offset(i)
-        if state[off + 97].to_u64() > MAX_USER_ID_LEN { return false }
-        if state[off + 98].to_u64() > MAX_USER_NAME_LEN { return false }
-        if state[off + 99].to_u64() > MAX_USER_DISP_LEN { return false }
+        if state[off + 161].to_u64() > MAX_USER_ID_LEN { return false }
+        if state[off + 162].to_u64() > MAX_USER_NAME_LEN { return false }
+        if state[off + 163].to_u64() > MAX_USER_DISP_LEN { return false }
+        if state[off + 164].to_u64() > MAX_STORED_RP_ID_LEN { return false }
     }
     let stored_crc: u32 = read_le32(state, STATE_CRC_OFFSET)
     let computed_crc: u32 = crc32_ieee(state[0..STATE_CRC_OFFSET])
     stored_crc == computed_crc
 }
 
-/// Loads persisted BKY2 state (or transparently upgrades a valid legacy BKY1 state in RAM).
-priv fn load_verified_state(mut state: [u8]) -> bool needs { CtapHal } {
+/// Loads persisted BKY3 state (or transparently upgrades valid legacy BKY2 / BKY1 state in RAM).
+pub fn load_verified_state(mut state: [u8]) -> bool needs { CtapHal } {
     zero_bytes(mut state)
     let loaded = CtapHal.load_state(mut state)
     let .Some(n) = loaded else { return false }
@@ -544,31 +628,79 @@ priv fn load_verified_state(mut state: [u8]) -> bool needs { CtapHal } {
     if n == STATE_BYTES {
         return validate_state_buf(state)
     }
+    if n == BKY2_BYTES {
+        if !validate_bky2_buf(state[0..BKY2_BYTES]) { return false }
+        let count: u64 = read_le16(state, 14).to_u64()
+        let tmp: [u8; 292] = [0; 292]
+        let rev: u64 = count
+        while rev > 0 {
+            let idx: u64 = rev - 1
+            let src_off: u64 = STATE_HEADER_LEN + idx * BKY2_CRED_LEN
+            let dst_off: u64 = cred_offset(idx)
+            copy_range(mut tmp, 0, state, src_off, BKY2_CRED_LEN)
+            for b in 0..CRED_RECORD_LEN {
+                state[dst_off + b] = 0
+            }
+            copy_range(mut state, dst_off, tmp, 0, 96)
+            state[dst_off + 160] = tmp[96]
+            state[dst_off + 161] = tmp[97]
+            state[dst_off + 162] = tmp[98]
+            state[dst_off + 163] = tmp[99]
+            copy_range(mut state, dst_off + 168, tmp, 100, MAX_USER_ID_LEN)
+            copy_range(mut state, dst_off + 232, tmp, 164, MAX_USER_NAME_LEN)
+            copy_range(mut state, dst_off + 296, tmp, 228, MAX_USER_DISP_LEN)
+            rev -= 1
+        }
+        zero_bytes(mut tmp)
+        let tail_start: u64 = cred_offset(count)
+        for b in tail_start..STATE_BYTES {
+            state[b] = 0
+        }
+        copy_range(mut state, 0, STATE_MAGIC_V3, 0, 4)
+        write_le16(mut state, 4, STATE_VERSION)
+        finalize_state_crc(mut state)
+        return true
+    }
     if n == BKY1_BYTES {
         if !validate_bky1_buf(state[0..BKY1_BYTES]) { return false }
-        // In-place reverse-copy migration from BKY1 (96 B records) to BKY2 (292 B records)
         let gen: u32 = read_le32(state, 6)
         let sc: u32 = read_le32(state, 10)
         let count: u64 = read_le16(state, 14).to_u64()
-        let v1_copy: [u8; 788] = [0; 788]
-        copy_range(mut v1_copy, 0, state, 0, BKY1_BYTES)
-        init_empty_state(mut state, gen)
+        let tmp1: [u8; 96] = [0; 96]
+        let rev: u64 = count
+        while rev > 0 {
+            let idx: u64 = rev - 1
+            let src_off: u64 = BKY1_HEADER_LEN + idx * BKY1_CRED_LEN
+            let dst_off: u64 = cred_offset(idx)
+            copy_range(mut tmp1, 0, state, src_off, BKY1_CRED_LEN)
+            for b in 0..CRED_RECORD_LEN {
+                state[dst_off + b] = 0
+            }
+            copy_range(mut state, dst_off, tmp1, 0, BKY1_CRED_LEN)
+            rev -= 1
+        }
+        zero_bytes(mut tmp1)
+        for b in 0..STATE_HEADER_LEN {
+            state[b] = 0
+        }
+        let tail_start: u64 = cred_offset(count)
+        for b in tail_start..STATE_BYTES {
+            state[b] = 0
+        }
+        copy_range(mut state, 0, STATE_MAGIC_V3, 0, 4)
+        write_le16(mut state, 4, STATE_VERSION)
+        write_le32(mut state, 6, gen)
         write_le32(mut state, 10, sc)
         write_le16(mut state, 14, count.to_u16())
-        for i in 0..count {
-            let src_off: u64 = BKY1_HEADER_LEN + i * BKY1_CRED_LEN
-            let dst_off: u64 = cred_offset(i)
-            copy_range(mut state, dst_off, v1_copy, src_off, BKY1_CRED_LEN)
-            state[dst_off + 96] = 0
-        }
-        zero_bytes(mut v1_copy)
+        state[16] = 0
+        state[17] = PIN_MAX_RETRIES
         finalize_state_crc(mut state)
         return true
     }
     false
 }
 
-priv fn cred_offset(idx: u64) -> u64 {
+pub fn cred_offset(idx: u64) -> u64 {
     STATE_HEADER_LEN + idx * CRED_RECORD_LEN
 }
 
@@ -589,12 +721,12 @@ priv fn find_rk_by_rp_user(state: [u8], rp_id_hash: [u8], user_id: [u8]) -> Opti
     let count: u64 = read_le16(state, 14).to_u64()
     for i in 0..count {
         let off: u64 = cred_offset(i)
-        let is_rk: bool = (state[off + 96] & CRED_FLAG_RK) != 0
-        let uid_len: u64 = state[off + 97].to_u64()
+        let is_rk: bool = (state[off + 160] & CRED_FLAG_RK) != 0
+        let uid_len: u64 = state[off + 161].to_u64()
         if is_rk
             && uid_len == user_id.len()
             && bytes_eq_range(state, off + CRED_ID_LEN, rp_id_hash, 0, HASH_LEN)
-            && bytes_eq_range(state, off + 100, user_id, 0, uid_len)
+            && bytes_eq_range(state, off + 168, user_id, 0, uid_len)
         {
             return .Some(i)
         }
@@ -604,7 +736,7 @@ priv fn find_rk_by_rp_user(state: [u8], rp_id_hash: [u8], user_id: [u8]) -> Opti
 
 /// Removes slot `idx` and shifts subsequent credentials left so newest credentials
 /// always occupy the highest indices.
-priv fn remove_cred_slot(mut state: [u8], idx: u64) {
+pub fn remove_cred_slot(mut state: [u8], idx: u64) {
     let count: u64 = read_le16(state, 14).to_u64()
     if idx >= count { return }
     let i: u64 = idx
@@ -651,6 +783,13 @@ priv fn serialize_tx(tx: TxContext, mut out: [u8]) {
     copy_range(mut out, TX_CURSOR_OFFSET + 8, tx.cursor_rp_hash, 0, 32)
     copy_range(mut out, TX_CURSOR_OFFSET + 40, tx.cursor_cdh, 0, 32)
     copy_range(mut out, TX_CURSOR_OFFSET + 72, tx.cursor_slots, 0, 8)
+
+    // CredMgmtCursor [1248..1260)
+    out[TX_CM_OFFSET] = tx.cm_mode
+    out[TX_CM_OFFSET + 1] = tx.cm_total
+    out[TX_CM_OFFSET + 2] = tx.cm_next
+    out[TX_CM_OFFSET + 3] = tx.cm_pad
+    copy_range(mut out, TX_CM_OFFSET + 4, tx.cm_slots, 0, 8)
 }
 
 priv fn deserialize_tx(buf: [u8], mut tx: TxContext) -> bool {
@@ -681,6 +820,12 @@ priv fn deserialize_tx(buf: [u8], mut tx: TxContext) -> bool {
     copy_range(mut tx.cursor_rp_hash, 0, buf, TX_CURSOR_OFFSET + 8, 32)
     copy_range(mut tx.cursor_cdh, 0, buf, TX_CURSOR_OFFSET + 40, 32)
     copy_range(mut tx.cursor_slots, 0, buf, TX_CURSOR_OFFSET + 72, 8)
+
+    tx.cm_mode = buf[TX_CM_OFFSET]
+    tx.cm_total = buf[TX_CM_OFFSET + 1]
+    tx.cm_next = buf[TX_CM_OFFSET + 2]
+    tx.cm_pad = buf[TX_CM_OFFSET + 3]
+    copy_range(mut tx.cm_slots, 0, buf, TX_CM_OFFSET + 4, 8)
     true
 }
 
@@ -702,6 +847,8 @@ struct MakeCredParams {
     exclude_list_start: u64
     exclude_list_len: u64
     has_exclude_list: bool
+    has_cred_protect: bool
+    cred_protect: u8
     rk: bool
     has_pin_auth: bool
     pin_auth: Span
@@ -738,7 +885,7 @@ struct ClientPinParams {
     pin_hash_enc: Span
 }
 
-priv fn map_cbor_err(e: CborError) -> u8 {
+pub fn map_cbor_err(e: CborError) -> u8 {
     match e {
         .InvalidType => CTAP2_ERR_INVALID_PARAMETER
         .Overflow => CTAP2_ERR_INVALID_PARAMETER
@@ -838,7 +985,7 @@ priv fn parse_cred_params_has_es256(mut d: Decoder, payload: [u8]) -> bool fails
     found_es256
 }
 
-priv fn parse_cred_descriptor(mut d: Decoder, payload: [u8]) -> Option<Span> fails { CborError } {
+pub fn parse_cred_descriptor(mut d: Decoder, payload: [u8]) -> Option<Span> fails { CborError } {
     let mlen: u64 = read_map_len(mut d, payload)?
     let has_id: bool = false
     let has_type: bool = false
@@ -876,6 +1023,7 @@ priv fn find_matching_cred_in_list(
     list_offset: u64,
     state: [u8],
     rp_id_hash: [u8],
+    uv_ok: bool,
 ) -> Option<u64> {
     let d: Decoder = Decoder { pos: list_offset, depth: 0, items: 0 }
     let count: u64 = (try read_array_len(mut d, payload)).ok() ?? 0
@@ -887,19 +1035,24 @@ priv fn find_matching_cred_in_list(
             copy_range(mut cid, 0, payload, id_span.offset, CRED_ID_LEN)
             let found = find_cred(state, rp_id_hash, cid)
             if found is .Some(idx) {
-                return .Some(idx)
+                let off: u64 = cred_offset(idx)
+                if cred_protect_allows(state[off + 160], true, uv_ok) {
+                    return .Some(idx)
+                }
             }
         }
     }
     .None
 }
 
-/// Collects all matching credentials for GetAssertion (allowList or newest-first RK scan).
+/// Collects all matching credentials for GetAssertion (allowList or newest-first RK scan),
+/// enforcing CTAP 2.1 `credProtect` policy against `has_allow_list` and `uv_ok`.
 priv fn collect_assertion_matches(
     payload: [u8],
     params: GetAssertParams,
     state: [u8],
     rp_id_hash: [u8],
+    uv_ok: bool,
     mut slots_out: [u8],
 ) -> u64 {
     let matched_count: u64 = 0
@@ -914,6 +1067,10 @@ priv fn collect_assertion_matches(
                 copy_range(mut cid, 0, payload, id_span.offset, CRED_ID_LEN)
                 let found = find_cred(state, rp_id_hash, cid)
                 if found is .Some(idx) {
+                    let off: u64 = cred_offset(idx)
+                    if !cred_protect_allows(state[off + 160], true, uv_ok) {
+                        continue
+                    }
                     // Deduplicate slot index
                     let dup: bool = false
                     for j in 0..matched_count {
@@ -937,8 +1094,12 @@ priv fn collect_assertion_matches(
     while rev > 0 {
         let idx: u64 = rev - 1
         let off: u64 = cred_offset(idx)
-        let is_rk: bool = (state[off + 96] & CRED_FLAG_RK) != 0
-        if is_rk && bytes_eq_range(state, off + CRED_ID_LEN, rp_id_hash, 0, HASH_LEN) {
+        let flags: u8 = state[off + 160]
+        let is_rk: bool = (flags & CRED_FLAG_RK) != 0
+        if is_rk
+            && cred_protect_allows(flags, false, uv_ok)
+            && bytes_eq_range(state, off + CRED_ID_LEN, rp_id_hash, 0, HASH_LEN)
+        {
             if matched_count < MAX_CREDS {
                 slots_out[matched_count] = idx.to_u8()
                 matched_count += 1
@@ -947,6 +1108,30 @@ priv fn collect_assertion_matches(
         rev -= 1
     }
     matched_count
+}
+
+priv fn parse_make_cred_extensions(mut d: Decoder, payload: [u8]) -> (u8, bool, u8) {
+    let mlen_r = try read_map_len(mut d, payload)
+    let .Ok(mlen) = mlen_r else { return (CTAP2_ERR_INVALID_PARAMETER, false, CRED_PROTECT_OPTIONAL) }
+    let has_cp: bool = false
+    let cp_lvl: u8 = CRED_PROTECT_OPTIONAL
+    for _ in 0..mlen {
+        let key_r = try read_tstr_span(mut d, payload)
+        let .Ok(key) = key_r else { return (CTAP2_ERR_INVALID_PARAMETER, false, CRED_PROTECT_OPTIONAL) }
+        if span_eq_bytes(payload, key, b"credProtect") {
+            let val_r = try read_uint(mut d, payload)
+            let .Ok(v) = val_r else { return (CTAP2_ERR_INVALID_PARAMETER, false, CRED_PROTECT_OPTIONAL) }
+            if v < 1 || v > 3 {
+                return (CTAP2_ERR_INVALID_PARAMETER, false, CRED_PROTECT_OPTIONAL)
+            }
+            has_cp = true
+            cp_lvl = v.to_u8()
+        } else {
+            let sk = try skip_item(mut d, payload)
+            if sk is .Err(e) { return (map_cbor_err(e), false, CRED_PROTECT_OPTIONAL) }
+        }
+    }
+    (CTAP2_OK, has_cp, cp_lvl)
 }
 
 priv fn parse_make_cred_options(mut d: Decoder, payload: [u8]) -> (u8, bool) {
@@ -1057,6 +1242,8 @@ priv fn parse_make_cred_request(payload: [u8]) -> Result<MakeCredParams, u8> {
     let has_excl: bool = false
     let excl_start: u64 = 0
     let excl_len: u64 = 0
+    let has_cred_protect: bool = false
+    let cred_protect: u8 = CRED_PROTECT_OPTIONAL
     let rk: bool = false
     let has_pin_auth: bool = false
     let pin_auth: Span = Span { offset: 0, len: 0 }
@@ -1097,6 +1284,11 @@ priv fn parse_make_cred_request(payload: [u8]) -> Result<MakeCredParams, u8> {
             let .Ok(cnt) = cnt_r else { return .Err(CTAP2_ERR_INVALID_PARAMETER) }
             excl_len = cnt
             has_excl = cnt > 0
+        } else if key == 6 {
+            let (rc, hcp, cp) = parse_make_cred_extensions(mut d, payload)
+            if rc != CTAP2_OK { return .Err(rc) }
+            has_cred_protect = hcp
+            cred_protect = cp
         } else if key == 7 {
             let (rc, rk_val) = parse_make_cred_options(mut d, payload)
             if rc != CTAP2_OK { return .Err(rc) }
@@ -1133,6 +1325,8 @@ priv fn parse_make_cred_request(payload: [u8]) -> Result<MakeCredParams, u8> {
         exclude_list_start: excl_start,
         exclude_list_len: excl_len,
         has_exclude_list: has_excl,
+        has_cred_protect,
+        cred_protect,
         rk,
         has_pin_auth,
         pin_auth,
@@ -1309,29 +1503,36 @@ priv fn parse_client_pin_request(payload: [u8]) -> Result<ClientPinParams, u8> {
     })
 }
 
-/// Encodes CTAP2 GetInfo response:
-/// `{ 1: ["FIDO_2_0"], 3: AAGUID(16B), 4: {"clientPin": <bool>, "rk": true, "up": true}, 5: 1024, 6: [1] }`.
+/// Encodes CTAP 2.1 Preview GetInfo response:
+/// `{ 1: ["FIDO_2_0", "FIDO_2_1_PRE"], 2: ["credProtect"], 3: AAGUID(16B), 4: {"rk": true, "up": true, "clientPin": <bool>, "credentialMgmtPreview": true}, 5: 1024, 6: [1] }`.
 pub fn encode_get_info_with_pin(pin_set: bool, mut resp: [u8]) -> Result<u64, u8> {
     let e: Encoder = Encoder.new(resp)
     let r = try {
-        write_map_header(mut e, mut resp, 5)?
-        // 1: ["FIDO_2_0"]
+        write_map_header(mut e, mut resp, 6)?
+        // 1: ["FIDO_2_0", "FIDO_2_1_PRE"]
         write_uint(mut e, mut resp, 1)?
-        write_array_header(mut e, mut resp, 1)?
+        write_array_header(mut e, mut resp, 2)?
         write_tstr(mut e, mut resp, b"FIDO_2_0")?
+        write_tstr(mut e, mut resp, b"FIDO_2_1_PRE")?
+        // 2: ["credProtect"]
+        write_uint(mut e, mut resp, 2)?
+        write_array_header(mut e, mut resp, 1)?
+        write_tstr(mut e, mut resp, b"credProtect")?
         // 3: AAGUID (16B)
         write_uint(mut e, mut resp, 3)?
         write_bstr(mut e, mut resp, AAGUID)?
-        // 4: {"rk": true, "up": true, "clientPin": pin_set}
-        // CTAP2 canonical map key order: shorter tstr first ("rk" < "up" < "clientPin")
+        // 4: {"rk": true, "up": true, "clientPin": pin_set, "credentialMgmtPreview": true}
+        // CTAP2 canonical map key order: len 2 ("rk" < "up") < len 9 ("clientPin") < len 21 ("credentialMgmtPreview")
         write_uint(mut e, mut resp, 4)?
-        write_map_header(mut e, mut resp, 3)?
+        write_map_header(mut e, mut resp, 4)?
         write_tstr(mut e, mut resp, b"rk")?
         write_bool(mut e, mut resp, true)?
         write_tstr(mut e, mut resp, b"up")?
         write_bool(mut e, mut resp, true)?
         write_tstr(mut e, mut resp, b"clientPin")?
         write_bool(mut e, mut resp, pin_set)?
+        write_tstr(mut e, mut resp, b"credentialMgmtPreview")?
+        write_bool(mut e, mut resp, true)?
         // 5: maxMsgSize = 1024
         write_uint(mut e, mut resp, 5)?
         write_uint(mut e, mut resp, MAX_MSG_SIZE)?
@@ -1467,7 +1668,7 @@ priv fn execute_client_pin(
         return (code, 0)
     }
 
-    let state: [u8; 2392] = [0; 2392]
+    let state: [u8; 3416] = [0; 3416]
     if !load_verified_state(mut state) {
         return (CTAP2_ERR_OTHER, 0)
     }
@@ -1844,6 +2045,8 @@ priv fn build_attested_auth_data(
     cred_id: [u8],
     pub_x: [u8],
     pub_y: [u8],
+    has_cred_protect: bool,
+    cred_protect: u8,
     mut out: [u8],
 ) -> Result<u64, u8> {
     if out.len() < ATTESTED_AUTH_DATA_LEN { return .Err(CTAP2_ERR_OTHER) }
@@ -1872,9 +2075,24 @@ priv fn build_attested_auth_data(
     }
     if cr is .Err(_) { return .Err(CTAP2_ERR_OTHER) }
     let cose_len: u64 = e.written()
-    if 87 + cose_len > out.len() { return .Err(CTAP2_ERR_OTHER) }
+    let total: u64 = 87 + cose_len
+    if total > out.len() { return .Err(CTAP2_ERR_OTHER) }
     copy_range(mut out, 87, cose_buf, 0, cose_len)
-    .Ok(87 + cose_len)
+    if has_cred_protect {
+        let ext_buf: [u8; 16] = [0; 16]
+        let ee: Encoder = Encoder.new(ext_buf)
+        let er = try {
+            write_map_header(mut ee, mut ext_buf, 1)?
+            write_tstr(mut ee, mut ext_buf, b"credProtect")?
+            write_uint(mut ee, mut ext_buf, cred_protect.to_u64())?
+        }
+        if er is .Err(_) { return .Err(CTAP2_ERR_OTHER) }
+        let ext_len: u64 = ee.written()
+        if total + ext_len > out.len() { return .Err(CTAP2_ERR_OTHER) }
+        copy_range(mut out, total, ext_buf, 0, ext_len)
+        total += ext_len
+    }
+    .Ok(total)
 }
 
 /// Executes MakeCredential after consuming a fresh transaction-bound `UserPresenceToken`
@@ -1901,7 +2119,7 @@ priv fn execute_make_credential(
         return (code, 0)
     }
 
-    let state: [u8; 2392] = [0; 2392]
+    let state: [u8; 3416] = [0; 3416]
     if !load_verified_state(mut state) {
         return (CTAP2_ERR_OTHER, 0)
     }
@@ -1919,13 +2137,14 @@ priv fn execute_make_credential(
         return (CTAP2_ERR_OTHER, 0)
     }
 
-    // Check excludeList after UP (prevents silent probing per CTAP2.0 §6.1)
+    // Check excludeList after UP (prevents silent probing per CTAP2.0 §6.1 / CTAP2.1 credProtect=3)
     if params.has_exclude_list {
         let excluded = find_matching_cred_in_list(
             payload,
             params.exclude_list_start,
             state,
             rp_id_hash,
+            uv_ok,
         )
         if excluded is .Some(_) {
             zero_bytes(mut state)
@@ -1969,7 +2188,7 @@ priv fn execute_make_credential(
         return (CTAP2_ERR_OTHER, 0)
     }
 
-    // Write new credential record at tail (newest index)
+    // Write new BKY3 credential record at tail (newest index)
     let off: u64 = cred_offset(cred_count)
     for b in 0..CRED_RECORD_LEN {
         state[off + b] = 0
@@ -1977,19 +2196,26 @@ priv fn execute_make_credential(
     copy_range(mut state, off, cred_id, 0, CRED_ID_LEN)
     copy_range(mut state, off + CRED_ID_LEN, rp_id_hash, 0, HASH_LEN)
     copy_range(mut state, off + CRED_ID_LEN + HASH_LEN, priv_key, 0, PRIV_KEY_LEN)
+    copy_range(mut state, off + 96, pub_x, 0, COORD_LEN)
+    copy_range(mut state, off + 128, pub_y, 0, COORD_LEN)
+    let cp_bits: u8 = (params.cred_protect & 0x03) << 1
+    let rk_bit: u8 = if params.rk { CRED_FLAG_RK } else { 0 }
+    state[off + 160] = rk_bit | cp_bits | CRED_FLAG_HAS_PUBKEY
+    let rlen: u64 = utf8_truncate_len(payload, params.rp_id.offset, params.rp_id.len, MAX_STORED_RP_ID_LEN)
+    state[off + 164] = rlen.to_u8()
+    copy_range(mut state, off + 360, payload, params.rp_id.offset, rlen)
     if params.rk {
-        state[off + 96] = CRED_FLAG_RK
-        state[off + 97] = params.user.id.len.to_u8()
-        copy_range(mut state, off + 100, payload, params.user.id.offset, params.user.id.len)
+        state[off + 161] = params.user.id.len.to_u8()
+        copy_range(mut state, off + 168, payload, params.user.id.offset, params.user.id.len)
         if params.user.has_name {
-            let nlen: u64 = if params.user.name.len > MAX_USER_NAME_LEN { MAX_USER_NAME_LEN } else { params.user.name.len }
-            state[off + 98] = nlen.to_u8()
-            copy_range(mut state, off + 164, payload, params.user.name.offset, nlen)
+            let nlen: u64 = utf8_truncate_len(payload, params.user.name.offset, params.user.name.len, MAX_USER_NAME_LEN)
+            state[off + 162] = nlen.to_u8()
+            copy_range(mut state, off + 232, payload, params.user.name.offset, nlen)
         }
         if params.user.has_display_name {
-            let dlen: u64 = if params.user.display_name.len > MAX_USER_DISP_LEN { MAX_USER_DISP_LEN } else { params.user.display_name.len }
-            state[off + 99] = dlen.to_u8()
-            copy_range(mut state, off + 228, payload, params.user.display_name.offset, dlen)
+            let dlen: u64 = utf8_truncate_len(payload, params.user.display_name.offset, params.user.display_name.len, MAX_USER_DISP_LEN)
+            state[off + 163] = dlen.to_u8()
+            copy_range(mut state, off + 296, payload, params.user.display_name.offset, dlen)
         }
     }
 
@@ -2004,16 +2230,29 @@ priv fn execute_make_credential(
         return (CTAP2_ERR_OTHER, 0)
     }
 
-    let flags: u8 = FLAG_UP | FLAG_AT | (if uv_ok { FLAG_UV } else { 0 })
-    let auth_data: [u8; 164] = [0; 164]
-    let ad_r = build_attested_auth_data(rp_id_hash, flags, sign_counter, cred_id, pub_x, pub_y, mut auth_data)
+    let flags: u8 = FLAG_UP
+        | FLAG_AT
+        | (if uv_ok { FLAG_UV } else { 0 })
+        | (if params.has_cred_protect { FLAG_ED } else { 0 })
+    let auth_data: [u8; 178] = [0; 178]
+    let ad_r = build_attested_auth_data(
+        rp_id_hash,
+        flags,
+        sign_counter,
+        cred_id,
+        pub_x,
+        pub_y,
+        params.has_cred_protect,
+        params.cred_protect,
+        mut auth_data,
+    )
     let .Ok(ad_len) = ad_r else {
         zero_bytes(mut priv_key)
         return (CTAP2_ERR_OTHER, 0)
     }
 
     // Packed self-attestation (WebAuthn §8.2 / CTAP 2.0 §6.1)
-    let to_sign: [u8; 196] = [0; 196]
+    let to_sign: [u8; 210] = [0; 210]
     copy_range(mut to_sign, 0, auth_data, 0, ad_len)
     copy_range(mut to_sign, ad_len, payload, params.client_data_hash.offset, HASH_LEN)
 
@@ -2080,17 +2319,17 @@ priv fn sign_assertion_slot(
     copy_range(mut cred_id, 0, state, off, CRED_ID_LEN)
     copy_range(mut priv_key, 0, state, off + CRED_ID_LEN + HASH_LEN, PRIV_KEY_LEN)
 
-    let uid_len: u64 = state[off + 97].to_u64()
-    let uname_len: u64 = state[off + 98].to_u64()
-    let udisp_len: u64 = state[off + 99].to_u64()
+    let uid_len: u64 = state[off + 161].to_u64()
+    let uname_len: u64 = state[off + 162].to_u64()
+    let udisp_len: u64 = state[off + 163].to_u64()
     let uid_buf: [u8; 64] = [0; 64]
     let uname_buf: [u8; 64] = [0; 64]
     let udisp_buf: [u8; 64] = [0; 64]
     if include_user {
-        copy_range(mut uid_buf, 0, state, off + 100, uid_len)
+        copy_range(mut uid_buf, 0, state, off + 168, uid_len)
         if (auth_flags & FLAG_UV) != 0 {
-            copy_range(mut uname_buf, 0, state, off + 164, uname_len)
-            copy_range(mut udisp_buf, 0, state, off + 228, udisp_len)
+            copy_range(mut uname_buf, 0, state, off + 232, uname_len)
+            copy_range(mut udisp_buf, 0, state, off + 296, udisp_len)
         }
     }
 
@@ -2186,13 +2425,14 @@ priv fn execute_get_assertion_common(
         return (CTAP2_ERR_OTHER, 0)
     }
 
-    let state: [u8; 2392] = [0; 2392]
+    let state: [u8; 3416] = [0; 3416]
     if !load_verified_state(mut state) {
         return (CTAP2_ERR_OTHER, 0)
     }
 
     let slots: [u8; 8] = [0; 8]
-    let matched: u64 = collect_assertion_matches(payload, params, state, rp_id_hash, mut slots)
+    let uv_ok: bool = (auth_flags & FLAG_UV) != 0
+    let matched: u64 = collect_assertion_matches(payload, params, state, rp_id_hash, uv_ok, mut slots)
     if matched == 0 {
         zero_bytes(mut state)
         return (CTAP2_ERR_NO_CREDENTIALS, 0)
@@ -2292,7 +2532,7 @@ priv fn execute_get_next_assertion(
         return (CTAP2_ERR_NOT_ALLOWED, 0)
     }
 
-    let state: [u8; 2392] = [0; 2392]
+    let state: [u8; 3416] = [0; 3416]
     if !load_verified_state(mut state) {
         clear_cursor(mut tx)
         return (CTAP2_ERR_OTHER, 0)
@@ -2333,7 +2573,7 @@ priv fn execute_reset(
     if !consume_up_token(move tok, expected_tx_id) {
         return (CTAP2_ERR_OTHER, 0)
     }
-    let state: [u8; 2392] = [0; 2392]
+    let state: [u8; 3416] = [0; 3416]
     let next_gen: u32 = 1
     if load_verified_state(mut state) {
         let cur_gen: u32 = read_le32(state, 6)
@@ -2347,6 +2587,7 @@ priv fn execute_reset(
     }
     clear_pin_session_all(mut tx)
     clear_cursor(mut tx)
+    clear_cm_cursor(mut tx)
     (CTAP2_OK, 0)
 }
 
@@ -2367,6 +2608,10 @@ pub fn ctap2_begin(mut tx: TxContext, req: [u8]) -> u8 needs { CtapHal } {
     if cmd != CMD_GET_NEXT_ASSERTION {
         clear_cursor(mut tx)
     }
+    // CTAP 2.1_PRE §6.8: any command other than credentialMgmtPreview (0x41) invalidates CredMgmtCursor
+    if cmd != CMD_CRED_MGMT_PRE {
+        clear_cm_cursor(mut tx)
+    }
 
     if cmd == CMD_GET_INFO {
         if payload.len() != 0 {
@@ -2383,6 +2628,20 @@ pub fn ctap2_begin(mut tx: TxContext, req: [u8]) -> u8 needs { CtapHal } {
     } else if cmd == CMD_CLIENT_PIN {
         let parsed = parse_client_pin_request(payload)
         if parsed is .Err(code) {
+            return code
+        }
+        tx.tx_id = next_tx_id(tx.tx_id)
+        tx.cmd = cmd
+        tx.up_required = 0
+        tx.uv_mode = UV_MODE_NONE
+        tx.req_len = req.len().to_u32()
+        copy_range(mut tx.req, 0, req, 0, req.len())
+        tx.phase = PHASE_PENDING_PROCESSING
+        STEP_PENDING_PROCESSING
+    } else if cmd == CMD_CRED_MGMT_PRE {
+        let parsed = parse_cred_mgmt_request(payload)
+        if parsed is .Err(code) {
+            clear_cm_cursor(mut tx)
             return code
         }
         tx.tx_id = next_tx_id(tx.tx_id)
@@ -2433,7 +2692,7 @@ pub fn ctap2_begin(mut tx: TxContext, req: [u8]) -> u8 needs { CtapHal } {
             let .Err(code) = parsed else { return CTAP2_ERR_OTHER }
             return code
         }
-        let state: [u8; 2392] = [0; 2392]
+        let state: [u8; 3416] = [0; 3416]
         if !load_verified_state(mut state) {
             return CTAP2_ERR_OTHER
         }
@@ -2466,7 +2725,7 @@ pub fn ctap2_begin(mut tx: TxContext, req: [u8]) -> u8 needs { CtapHal } {
             let .Err(code) = parsed else { return CTAP2_ERR_OTHER }
             return code
         }
-        let state: [u8; 2392] = [0; 2392]
+        let state: [u8; 3416] = [0; 3416]
         if !load_verified_state(mut state) {
             return CTAP2_ERR_OTHER
         }
@@ -2493,7 +2752,14 @@ pub fn ctap2_begin(mut tx: TxContext, req: [u8]) -> u8 needs { CtapHal } {
                 return CTAP2_ERR_OTHER
             }
             let slots: [u8; 8] = [0; 8]
-            let matched: u64 = collect_assertion_matches(payload, params, state, rp_id_hash, mut slots)
+            let matched: u64 = collect_assertion_matches(
+                payload,
+                params,
+                state,
+                rp_id_hash,
+                uv_mode == UV_MODE_VERIFIED,
+                mut slots,
+            )
             zero_bytes(mut state)
             if matched == 0 {
                 return CTAP2_ERR_NO_CREDENTIALS
@@ -2546,7 +2812,7 @@ pub fn ctap2_poll(mut tx: TxContext, up_event: u8, mut resp: [u8]) -> (u8, u64) 
 
     if tx.phase == PHASE_PENDING_PROCESSING {
         let result: (u8, u64) = if cmd == CMD_GET_INFO {
-            let state: [u8; 2392] = [0; 2392]
+            let state: [u8; 3416] = [0; 3416]
             if !load_verified_state(mut state) {
                 (CTAP2_ERR_OTHER, 0)
             } else {
@@ -2559,6 +2825,8 @@ pub fn ctap2_poll(mut tx: TxContext, up_event: u8, mut resp: [u8]) -> (u8, u64) 
             }
         } else if cmd == CMD_CLIENT_PIN {
             execute_client_pin(mut tx, payload, mut resp)
+        } else if cmd == CMD_CRED_MGMT_PRE {
+            execute_cred_mgmt(mut tx, payload, mut resp)
         } else if cmd == CMD_GET_NEXT_ASSERTION {
             execute_get_next_assertion(mut tx, mut resp)
         } else if cmd == CMD_GET_ASSERTION && tx.up_required == 0 {
@@ -2603,7 +2871,7 @@ pub fn ctap2_poll(mut tx: TxContext, up_event: u8, mut resp: [u8]) -> (u8, u64) 
     // Empty pinAuth touch probe (CTAP 2.0 §6.1 / §6.2): consume touch, never sign, never decrement retries
     if uv_mode == UV_MODE_EMPTY_PROBE && (cmd == CMD_MAKE_CREDENTIAL || cmd == CMD_GET_ASSERTION) {
         let _ = consume_up_token(move tok, tx_id)
-        let state: [u8; 2392] = [0; 2392]
+        let state: [u8; 3416] = [0; 3416]
         let rc_probe: u8 = if !load_verified_state(mut state) {
             CTAP2_ERR_OTHER
         } else {
@@ -2638,17 +2906,19 @@ pub fn ctap2_poll(mut tx: TxContext, up_event: u8, mut resp: [u8]) -> (u8, u64) 
     result
 }
 
-/// Cancels any active transaction and clears AssertCursor without clearing PinSession.
+/// Cancels any active transaction and clears AssertCursor/CredMgmtCursor without clearing PinSession.
 pub fn ctap2_cancel(mut tx: TxContext) {
     clear_tx_active(mut tx)
     clear_cursor(mut tx)
+    clear_cm_cursor(mut tx)
 }
 
-/// Handles USB bus reset / unmount: cancels tx, clears AssertCursor, and invalidates active
+/// Handles USB bus reset / unmount: cancels tx, clears AssertCursor/CredMgmtCursor, and invalidates active
 /// pin_token, while PRESERVING consecutive PIN failure lockouts (USB reset != power cycle).
 pub fn ctap2_usb_reset(mut tx: TxContext) {
     clear_tx_active(mut tx)
     clear_cursor(mut tx)
+    clear_cm_cursor(mut tx)
     invalidate_pin_token(mut tx)
 }
 
@@ -2663,7 +2933,7 @@ pub fn export_ctap2_tx_size() -> u32 {
 
 @export("blood_ctap2_begin")
 pub fn export_ctap2_begin(req: [u8]) -> u8 needs { CtapHalExtern, CtapTxStore } {
-    let wire: [u8; 1248] = [0; 1248]
+    let wire: [u8; 1260] = [0; 1260]
     if CtapTxStore.load_tx(mut wire, TX_WIRE_BYTES.to_u32()) != 0 {
         return CTAP2_ERR_OTHER
     }
@@ -2687,7 +2957,7 @@ pub fn export_ctap2_poll(up_event: u8, mut resp: [u8], mut resp_len_out: [u8]) -
         return CTAP2_ERR_INVALID_LENGTH
     }
     write_le32(mut resp_len_out, 0, 0)
-    let wire: [u8; 1248] = [0; 1248]
+    let wire: [u8; 1260] = [0; 1260]
     if CtapTxStore.load_tx(mut wire, TX_WIRE_BYTES.to_u32()) != 0 {
         return CTAP2_ERR_OTHER
     }
@@ -2713,7 +2983,7 @@ pub fn export_ctap2_poll(up_event: u8, mut resp: [u8], mut resp_len_out: [u8]) -
 
 @export("blood_ctap2_cancel")
 pub fn export_ctap2_cancel() needs { CtapTxStore } {
-    let wire: [u8; 1248] = [0; 1248]
+    let wire: [u8; 1260] = [0; 1260]
     let tx: TxContext = TxContext.new()
     if CtapTxStore.load_tx(mut wire, TX_WIRE_BYTES.to_u32()) == 0 {
         let _ = deserialize_tx(wire, mut tx)
@@ -2725,7 +2995,7 @@ pub fn export_ctap2_cancel() needs { CtapTxStore } {
 
 @export("blood_ctap2_usb_reset")
 pub fn export_ctap2_usb_reset() needs { CtapTxStore } {
-    let wire: [u8; 1248] = [0; 1248]
+    let wire: [u8; 1260] = [0; 1260]
     let tx: TxContext = TxContext.new()
     if CtapTxStore.load_tx(mut wire, TX_WIRE_BYTES.to_u32()) == 0 {
         let _ = deserialize_tx(wire, mut tx)

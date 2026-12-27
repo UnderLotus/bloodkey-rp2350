@@ -1,7 +1,7 @@
 namespace bloodkey_ctap
 
 pub struct MockHalState {
-    pub storage: [u8; 2392]
+    pub storage: [u8; 3416]
     pub storage_len: u64
     pub rng_counter: u64
     pub keygen_calls: u64
@@ -21,7 +21,7 @@ pub struct MockHalState {
 
 pub fn MockHalState.new() -> MockHalState {
     MockHalState {
-        storage: [0; 2392],
+        storage: [0; 3416],
         storage_len: 0,
         rng_counter: 1,
         keygen_calls: 0,
@@ -179,7 +179,7 @@ pub layer CtapHal.Mock(move st: Shared<Mutex<MockHalState>>): CtapHal {
     fn save_state(data: [u8]) -> bool {
         st.with_mutex { m =>
             if m.fail_save { return false }
-            if data.len() > 2392 { return false }
+            if data.len() > 3416 { return false }
             for i in 0..data.len() {
                 m.storage[i] = data[i]
             }
@@ -191,7 +191,7 @@ pub layer CtapHal.Mock(move st: Shared<Mutex<MockHalState>>): CtapHal {
     fn reset_state(data: [u8]) -> bool {
         st.with_mutex { m =>
             if m.fail_save { return false }
-            if data.len() > 2392 { return false }
+            if data.len() > 3416 { return false }
             for i in 0..data.len() {
                 m.storage[i] = data[i]
             }
@@ -477,7 +477,7 @@ test "canonical CBOR rejects malformed inputs" {
     assert wr is .Err(.BufferFull)
 }
 
-test "GetInfo returns exact FIDO_2_0 canonical CBOR" {
+test "GetInfo returns exact CTAP 2.1 canonical CBOR" {
     let ms = Shared.new_mutex(MockHalState.new())
     defer Shared.release_mutex(move ms)
     let h = ms.share()
@@ -495,12 +495,19 @@ test "GetInfo returns exact FIDO_2_0 canonical CBOR" {
         assert (try validate_canonical_full(cbor)).is_ok()
 
         let d: Decoder = Decoder.new()
-        assert (try read_map_len(mut d, cbor)).ok() == .Some(5)
-        // 1: ["FIDO_2_0"]
+        assert (try read_map_len(mut d, cbor)).ok() == .Some(6)
+        // 1: ["FIDO_2_0", "FIDO_2_1_PRE"]
         assert (try read_uint(mut d, cbor)).ok() == .Some(1)
+        assert (try read_array_len(mut d, cbor)).ok() == .Some(2)
+        let v1 = (try read_tstr_span(mut d, cbor)).ok()
+        assert v1 is .Some(v1s) && span_eq_bytes(cbor, v1s, b"FIDO_2_0")
+        let v2 = (try read_tstr_span(mut d, cbor)).ok()
+        assert v2 is .Some(v2s) && span_eq_bytes(cbor, v2s, b"FIDO_2_1_PRE")
+        // 2: ["credProtect"]
+        assert (try read_uint(mut d, cbor)).ok() == .Some(2)
         assert (try read_array_len(mut d, cbor)).ok() == .Some(1)
-        let ver = (try read_tstr_span(mut d, cbor)).ok()
-        assert ver is .Some(vs) && span_eq_bytes(cbor, vs, b"FIDO_2_0")
+        let ext1 = (try read_tstr_span(mut d, cbor)).ok()
+        assert ext1 is .Some(e1s) && span_eq_bytes(cbor, e1s, b"credProtect")
         // 3: AAGUID (16B)
         assert (try read_uint(mut d, cbor)).ok() == .Some(3)
         let ag = (try read_bstr_span(mut d, cbor)).ok()
@@ -510,9 +517,9 @@ test "GetInfo returns exact FIDO_2_0 canonical CBOR" {
             0x42, 0x4C, 0x4F, 0x4F, 0x44, 0x4B, 0x45, 0x59,
             0x52, 0x50, 0x32, 0x33, 0x35, 0x30, 0x00, 0x01,
         ])
-        // 4: {"rk": true, "up": true, "clientPin": false}
+        // 4: {"rk": true, "up": true, "clientPin": false, "credentialMgmtPreview": true}
         assert (try read_uint(mut d, cbor)).ok() == .Some(4)
-        assert (try read_map_len(mut d, cbor)).ok() == .Some(3)
+        assert (try read_map_len(mut d, cbor)).ok() == .Some(4)
         let k1 = (try read_tstr_span(mut d, cbor)).ok()
         assert k1 is .Some(k1s) && span_eq_bytes(cbor, k1s, b"rk")
         assert (try read_bool(mut d, cbor)).ok() == .Some(true)
@@ -522,6 +529,9 @@ test "GetInfo returns exact FIDO_2_0 canonical CBOR" {
         let k3 = (try read_tstr_span(mut d, cbor)).ok()
         assert k3 is .Some(k3s) && span_eq_bytes(cbor, k3s, b"clientPin")
         assert (try read_bool(mut d, cbor)).ok() == .Some(false)
+        let k4 = (try read_tstr_span(mut d, cbor)).ok()
+        assert k4 is .Some(k4s) && span_eq_bytes(cbor, k4s, b"credentialMgmtPreview")
+        assert (try read_bool(mut d, cbor)).ok() == .Some(true)
         // 5: 1024
         assert (try read_uint(mut d, cbor)).ok() == .Some(5)
         assert (try read_uint(mut d, cbor)).ok() == .Some(1024)

@@ -34,6 +34,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from fido2.ctap import CtapError
 from fido2.ctap2 import Ctap2
+from fido2.ctap2.credman import CredentialManagement
 from fido2.ctap2.pin import ClientPin, PinProtocolV1
 from fido2.hid import CtapHidDevice
 
@@ -124,14 +125,16 @@ def main() -> int:
 
     ctap = Ctap2(dev)
     info = ctap.get_info()
-    print(f"  versions={info.versions} aaguid={info.aaguid} options={info.options} pin_protocols={info.pin_uv_protocols} max_msg_size={info.max_msg_size}")
-    assert info.versions == ["FIDO_2_0"], f"Unexpected versions: {info.versions}"
+    print(f"  versions={info.versions} extensions={info.extensions} aaguid={info.aaguid} options={info.options} pin_protocols={info.pin_uv_protocols} max_msg_size={info.max_msg_size}")
+    assert info.versions == ["FIDO_2_0", "FIDO_2_1_PRE"], f"Unexpected versions: {info.versions}"
+    assert info.extensions == ["credProtect"], f"Unexpected extensions: {info.extensions}"
     assert info.max_msg_size == 1024
     assert info.options.get("rk") is True
     assert info.options.get("up") is True
+    assert info.options.get("credentialMgmtPreview") is True
     assert "clientPin" in info.options and "uv" not in info.options
     assert info.pin_uv_protocols == [1], f"Expected pinProtocols=[1], got {info.pin_uv_protocols}"
-    print("[PASS] authenticatorGetInfo strictly matches Phase 4 FIDO_2_0 + ClientPIN v1 + RK slice")
+    print("[PASS] authenticatorGetInfo strictly matches FIDO_2_1_PRE + credProtect + credentialMgmtPreview + ClientPIN v1 + RK")
 
     print("=== [3] Clean slate via authenticatorReset (within 10s boot window) ===")
     t = trigger_sim_touch_after(0.25)
@@ -370,7 +373,134 @@ def main() -> int:
     assert ga_nouv.user == {"id": b"pk-bob"}, f"UV=0 must hide PII, got {ga_nouv.user}"
     print("[PASS] Discoverable GetAssertion (newest-first), GetNextAssertion (no extra touch), and UV=0 PII privacy verified")
 
-    print("=== [14] Final Reset wipes PIN and Passkeys cleanly ===")
+    print("=== [14] Phase 5 credProtect (levels 2 & 3) extension output and enforcement ===")
+    cp2_rp_id = "cp2.bloodkey.test"
+    cdh_cp2 = hashlib.sha256(b"cp2-mc").digest()
+    auth_cp2 = PinProtocolV1().authenticate(pin_token, cdh_cp2)
+    t = trigger_sim_touch_after(0.25)
+    att_cp2 = ctap.make_credential(
+        cdh_cp2,
+        {"id": cp2_rp_id, "name": "CP2 RP"},
+        {"id": b"cp2-u", "name": "cp2@test", "displayName": "CP2"},
+        params,
+        extensions={"credProtect": 2},
+        options={"rk": True},
+        pin_uv_param=auth_cp2,
+        pin_uv_protocol=1,
+    )
+    t.join()
+    assert att_cp2.auth_data.flags == 0xC5, f"Expected UP|UV|AT|ED (0xC5), got 0x{att_cp2.auth_data.flags:02x}"
+    assert att_cp2.auth_data.extensions == {"credProtect": 2}, f"Unexpected ext: {att_cp2.auth_data.extensions}"
+    cid_cp2 = att_cp2.auth_data.credential_data.credential_id
+    pub_cp2 = cose_ec2_to_public_key(att_cp2.auth_data.credential_data.public_key)
+    pub_cp2.verify(att_cp2.att_stmt["sig"], bytes(att_cp2.auth_data) + cdh_cp2, ec.ECDSA(hashes.SHA256()))
+
+    # Level 2: discoverable without UV -> 0x2E; allowList without UV -> OK; discoverable with UV -> OK
+    t = trigger_sim_touch_after(0.25)
+    try:
+        ctap.get_assertion(cp2_rp_id, cdh_pga)
+        raise AssertionError("credProtect=2 must reject discoverable GetAssertion without UV")
+    except CtapError as e:
+        assert e.code == CtapError.ERR.NO_CREDENTIALS, f"Expected 0x2E, got {e}"
+    finally:
+        t.join()
+
+    t = trigger_sim_touch_after(0.25)
+    ga_cp2_allow = ctap.get_assertion(cp2_rp_id, cdh_pga, allow_list=[{"type": "public-key", "id": cid_cp2}])
+    t.join()
+    pub_cp2.verify(ga_cp2_allow.signature, bytes(ga_cp2_allow.auth_data) + cdh_pga, ec.ECDSA(hashes.SHA256()))
+
+    t = trigger_sim_touch_after(0.25)
+    ga_cp2_uv = ctap.get_assertion(cp2_rp_id, cdh_pga, pin_uv_param=auth_ga, pin_uv_protocol=1)
+    t.join()
+    assert ga_cp2_uv.auth_data.flags == 0x05
+
+    cp3_rp_id = "cp3.bloodkey.test"
+    cdh_cp3 = hashlib.sha256(b"cp3-mc").digest()
+    auth_cp3 = PinProtocolV1().authenticate(pin_token, cdh_cp3)
+    t = trigger_sim_touch_after(0.25)
+    att_cp3 = ctap.make_credential(
+        cdh_cp3,
+        {"id": cp3_rp_id, "name": "CP3 RP"},
+        {"id": b"cp3-u", "name": "cp3@test", "displayName": "CP3"},
+        params,
+        extensions={"credProtect": 3},
+        options={"rk": True},
+        pin_uv_param=auth_cp3,
+        pin_uv_protocol=1,
+    )
+    t.join()
+    assert att_cp3.auth_data.flags == 0xC5
+    assert att_cp3.auth_data.extensions == {"credProtect": 3}
+    cid_cp3 = att_cp3.auth_data.credential_data.credential_id
+    pub_cp3 = cose_ec2_to_public_key(att_cp3.auth_data.credential_data.public_key)
+    pub_cp3.verify(att_cp3.att_stmt["sig"], bytes(att_cp3.auth_data) + cdh_cp3, ec.ECDSA(hashes.SHA256()))
+
+    # Level 3: allowList without UV -> STILL 0x2E; allowList WITH UV -> OK
+    t = trigger_sim_touch_after(0.25)
+    try:
+        ctap.get_assertion(cp3_rp_id, cdh_pga, allow_list=[{"type": "public-key", "id": cid_cp3}])
+        raise AssertionError("credProtect=3 must reject allowList GetAssertion without UV")
+    except CtapError as e:
+        assert e.code == CtapError.ERR.NO_CREDENTIALS, f"Expected 0x2E, got {e}"
+    finally:
+        t.join()
+
+    t = trigger_sim_touch_after(0.25)
+    ga_cp3_uv = ctap.get_assertion(
+        cp3_rp_id, cdh_pga,
+        allow_list=[{"type": "public-key", "id": cid_cp3}],
+        pin_uv_param=auth_ga, pin_uv_protocol=1,
+    )
+    t.join()
+    pub_cp3.verify(ga_cp3_uv.signature, bytes(ga_cp3_uv.auth_data) + cdh_pga, ec.ECDSA(hashes.SHA256()))
+    print("[PASS] credProtect levels 2 & 3 extension output and enforcement verified")
+
+    print("=== [15] Phase 5 CredentialManagement (0x0A): metadata, enumerate RPs/creds, delete + reboot persistence ===")
+    cm = CredentialManagement(ctap, PinProtocolV1(), pin_token)
+    meta = cm.get_metadata()
+    assert meta[CredentialManagement.RESULT.EXISTING_CRED_COUNT] == 4, f"Expected 4 RK creds, got {meta}"
+    assert meta[CredentialManagement.RESULT.MAX_REMAINING_COUNT] == 4, f"Expected 4 remaining, got {meta}"
+
+    rps = cm.enumerate_rps()
+    rp_ids = {r[CredentialManagement.RESULT.RP]["id"] for r in rps}
+    assert rp_ids == {pk_rp_id, cp2_rp_id, cp3_rp_id}, f"Unexpected RPs: {rp_ids}"
+
+    pk_creds = cm.enumerate_creds(hashlib.sha256(pk_rp_id.encode()).digest())
+    assert len(pk_creds) == 2, f"Expected 2 creds for {pk_rp_id}, got {len(pk_creds)}"
+    alice_entry = [c for c in pk_creds if c[CredentialManagement.RESULT.USER]["id"] == b"pk-alice"][0]
+    assert alice_entry[CredentialManagement.RESULT.CRED_PROTECT] == 1
+    assert cose_ec2_to_public_key(alice_entry[CredentialManagement.RESULT.PUBLIC_KEY]).public_numbers() == pub_alice.public_numbers()
+
+    cp3_creds = cm.enumerate_creds(hashlib.sha256(cp3_rp_id.encode()).digest())
+    assert len(cp3_creds) == 1 and cp3_creds[0][CredentialManagement.RESULT.CRED_PROTECT] == 3
+
+    # Delete Alice's credential and confirm metadata updates + reboot does not resurrect it
+    cm.delete_cred(alice_entry[CredentialManagement.RESULT.CREDENTIAL_ID])
+    meta2 = cm.get_metadata()
+    assert meta2[CredentialManagement.RESULT.EXISTING_CRED_COUNT] == 3
+    assert meta2[CredentialManagement.RESULT.MAX_REMAINING_COUNT] == 5
+
+    dev.close()
+    res = subprocess.run(["picotool", "reboot", "-f"], text=True, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"picotool reboot -f failed: {res.stdout} {res.stderr}")
+    time.sleep(2.0)
+
+    dev = wait_for_fido_device()
+    ctap = Ctap2(dev)
+    pin_client = ClientPin(ctap, PinProtocolV1())
+    pin_token = pin_client.get_pin_token("5678")
+    auth_ga2 = PinProtocolV1().authenticate(pin_token, cdh_pga)
+    t = trigger_sim_touch_after(0.25)
+    ga_after_del = ctap.get_assertion(pk_rp_id, cdh_pga, pin_uv_param=auth_ga2, pin_uv_protocol=1)
+    t.join()
+    assert ga_after_del.user["id"] == b"pk-bob"
+    assert ga_after_del.number_of_credentials is None, "Deleted alice credential resurrected!"
+    pub_bob.verify(ga_after_del.signature, bytes(ga_after_del.auth_data) + cdh_pga, ec.ECDSA(hashes.SHA256()))
+    print("[PASS] CredentialManagement metadata, RP/cred enumeration, single-cred delete, and post-reboot non-resurrection verified")
+
+    print("=== [16] Final Reset wipes PIN and Passkeys cleanly ===")
     dev.close()
     res = subprocess.run(["picotool", "reboot", "-f"], text=True, capture_output=True)
     if res.returncode != 0:
@@ -387,7 +517,7 @@ def main() -> int:
     print("  Final CDC:", final_status)
     assert "TRAPS=0" in final_status, f"Unexpected traps: {final_status}"
     dev.close()
-    print("=== GATE G3 + PHASE 4 END-TO-END HARDWARE FIDO2/PASSKEY VERIFICATION PASSED (14/14) ===")
+    print("=== GATE G3 + PHASE 5 END-TO-END HARDWARE FIDO2/CTAP2.1 VERIFICATION PASSED (16/16) ===")
     return 0
 
 
