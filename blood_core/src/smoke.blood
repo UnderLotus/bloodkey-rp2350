@@ -1,0 +1,78 @@
+namespace bloodkey_core
+
+@overflow(wrap)
+pub fn smoke_step(tick: u32, seed: u32) -> u32 {
+    let x: u32 = tick ^ seed
+    let y: u32 = (x * 1664525) + 1013904223
+    y ^ (y >> 16)
+}
+
+@overflow(wrap)
+pub fn smoke_checksum(count: u32, seed: u32) -> u32 {
+    loop (i: u32 = 0, acc: u32 = seed) {
+        if i >= count { break acc }
+        let next = smoke_step(i, acc)
+        continue(i + 1, acc ^ next ^ (i * 0x9E3779B9))
+    }
+}
+
+@overflow(wrap)
+pub fn led_rgb(tick: u32) -> u32 {
+    let phase: u32 = tick % 3
+    if phase == 0 {
+        0x00001020
+    } else if phase == 1 {
+        0x00002010
+    } else {
+        0x00100020
+    }
+}
+
+@export("blood_smoke_step")
+pub fn export_smoke_step(tick: u32, seed: u32) -> u32 {
+    smoke_step(tick, seed)
+}
+
+@export("blood_smoke_checksum")
+pub fn export_smoke_checksum(count: u32, seed: u32) -> u32 {
+    smoke_checksum(count, seed)
+}
+
+@export("blood_led_rgb")
+pub fn export_led_rgb(tick: u32) -> u32 {
+    led_rgb(tick)
+}
+
+/// Root entry required by `blood build --emit ir` so all `@export` symbols stay reachable.
+pub fn main() -> u8 {
+    provide { ProbeHal } {
+        let a = export_smoke_step(1, 0x424B5931)
+        let b = export_smoke_checksum(64, a)
+        let c = export_led_rgb(b)
+        let req: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
+        let resp: [u8; 4] = [0, 0, 0, 0]
+        let out_len: u32 = 0
+        let st = export_abi_probe(req, mut resp, mut out_len)
+        ((c & 0xFF) ^ st.to_u32() ^ out_len).to_u8()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_heap(tick: u32, seed: u32) -> u32 {
+    smoke_step(tick, seed) ^ smoke_checksum(16, seed) ^ led_rgb(tick)
+}
+
+test "smoke deterministic vectors and zero-heap" {
+    let s1 = smoke_step(1, 0x424B5931)
+    assert s1 == 0x557BCFB4
+    assert s1 != smoke_step(2, 0x424B5931)
+
+    // Pin exact oracle values verified against RV32IMAC hardware output
+    let c64 = smoke_checksum(64, 0x424B5931)
+    assert c64 == 0x1A5FEEC9
+
+    assert led_rgb(0) == 0x00001020
+    assert led_rgb(1) == 0x00002010
+    assert led_rgb(2) == 0x00100020
+    let _ = check_zero_heap(3, 0x424B5931)
+}

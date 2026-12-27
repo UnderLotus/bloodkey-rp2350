@@ -1,0 +1,483 @@
+namespace bloodkey_ctap
+
+pub const MAJOR_UINT: u8 = 0
+pub const MAJOR_NEG: u8 = 1
+pub const MAJOR_BSTR: u8 = 2
+pub const MAJOR_TSTR: u8 = 3
+pub const MAJOR_ARRAY: u8 = 4
+pub const MAJOR_MAP: u8 = 5
+pub const MAJOR_TAG: u8 = 6
+pub const MAJOR_SIMPLE: u8 = 7
+
+pub const MAX_DEPTH: u64 = 8
+pub const MAX_ITEMS: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum CborError {
+    Truncated
+    IndefiniteLength
+    NonCanonicalInt
+    InvalidAdditionalInfo
+    InvalidType
+    InvalidSimple
+    InvalidUtf8
+    UnsupportedTag
+    DepthExceeded
+    ItemLimit
+    KeyOrder
+    DuplicateKey
+    TrailingBytes
+    Overflow
+    BufferFull
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub offset: u64
+    pub len: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Head {
+    pub major: u8
+    pub arg: u64
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Decoder {
+    pub pos: u64
+    pub depth: u64
+    pub items: u64
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder { pos: 0, depth: 0, items: 0 }
+}
+
+pub fn Decoder.remaining(d: Decoder, buf: [u8]) -> u64 {
+    if d.pos >= buf.len() { 0 } else { buf.len() - d.pos }
+}
+
+priv fn charge_item(mut d: Decoder) fails { CborError } {
+    if d.items >= MAX_ITEMS { fail .ItemLimit }
+    d.items += 1
+}
+
+priv fn ensure_bytes(buf: [u8], pos: u64, n: u64) fails { CborError } {
+    if pos > buf.len() { fail .Truncated }
+    let rem: u64 = buf.len() - pos
+    if n > rem { fail .Truncated }
+}
+
+pub fn read_be16(buf: [u8], pos: u64) -> u64 fails { CborError } {
+    ensure_bytes(buf, pos, 2)?
+    let b0: u64 = buf[pos].to_u64()
+    let b1: u64 = buf[pos + 1].to_u64()
+    (b0 << 8) | b1
+}
+
+pub fn read_be32(buf: [u8], pos: u64) -> u64 fails { CborError } {
+    ensure_bytes(buf, pos, 4)?
+    let b0: u64 = buf[pos].to_u64()
+    let b1: u64 = buf[pos + 1].to_u64()
+    let b2: u64 = buf[pos + 2].to_u64()
+    let b3: u64 = buf[pos + 3].to_u64()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+pub fn read_be64(buf: [u8], pos: u64) -> u64 fails { CborError } {
+    ensure_bytes(buf, pos, 8)?
+    let hi: u64 = read_be32(buf, pos)?
+    let lo: u64 = read_be32(buf, pos + 4)?
+    (hi << 32) | lo
+}
+
+/// Validates RFC 3629 UTF-8 over `buf[start..start+len]` without allocation.
+pub fn validate_utf8(buf: [u8], start: u64, len: u64) fails { CborError } {
+    ensure_bytes(buf, start, len)?
+    let end: u64 = start + len
+    loop (i: u64 = start) {
+        if i >= end { break }
+        let b0: u8 = buf[i]
+        if b0 <= 0x7F {
+            continue(i + 1)
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if end - i < 2 { fail .InvalidUtf8 }
+            let b1: u8 = buf[i + 1]
+            if (b1 & 0xC0) != 0x80 { fail .InvalidUtf8 }
+            continue(i + 2)
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            if end - i < 3 { fail .InvalidUtf8 }
+            let b1: u8 = buf[i + 1]
+            let b2: u8 = buf[i + 2]
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { fail .InvalidUtf8 }
+            if b0 == 0xE0 && b1 < 0xA0 { fail .InvalidUtf8 }
+            if b0 == 0xED && b1 >= 0xA0 { fail .InvalidUtf8 }
+            continue(i + 3)
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            if end - i < 4 { fail .InvalidUtf8 }
+            let b1: u8 = buf[i + 1]
+            let b2: u8 = buf[i + 2]
+            let b3: u8 = buf[i + 3]
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { fail .InvalidUtf8 }
+            if b0 == 0xF0 && b1 < 0x90 { fail .InvalidUtf8 }
+            if b0 == 0xF4 && b1 >= 0x90 { fail .InvalidUtf8 }
+            continue(i + 4)
+        } else {
+            fail .InvalidUtf8
+        }
+    }
+}
+
+pub fn peek_major(d: Decoder, buf: [u8]) -> u8 fails { CborError } {
+    ensure_bytes(buf, d.pos, 1)?
+    buf[d.pos] >> 5
+}
+
+pub fn read_head(mut d: Decoder, buf: [u8]) -> Head fails { CborError } {
+    charge_item(mut d)?
+    ensure_bytes(buf, d.pos, 1)?
+    let start: u64 = d.pos
+    let initial: u8 = buf[start]
+    let major: u8 = initial >> 5
+    let ai: u8 = initial & 0x1F
+    d.pos = start + 1
+
+    let arg: u64 = if ai < 24 {
+        ai.to_u64()
+    } else if ai == 24 {
+        ensure_bytes(buf, d.pos, 1)?
+        let v: u64 = buf[d.pos].to_u64()
+        d.pos += 1
+        if v < 24 { fail .NonCanonicalInt }
+        v
+    } else if ai == 25 {
+        let v: u64 = read_be16(buf, d.pos)?
+        d.pos += 2
+        if v < 256 { fail .NonCanonicalInt }
+        v
+    } else if ai == 26 {
+        let v: u64 = read_be32(buf, d.pos)?
+        d.pos += 4
+        if v < 65536 { fail .NonCanonicalInt }
+        v
+    } else if ai == 27 {
+        let v: u64 = read_be64(buf, d.pos)?
+        d.pos += 8
+        if v < 4294967296 { fail .NonCanonicalInt }
+        v
+    } else if ai == 31 {
+        fail .IndefiniteLength
+    } else {
+        fail .InvalidAdditionalInfo
+    }
+
+    Head { major, arg, start, end: d.pos }
+}
+
+pub fn read_uint(mut d: Decoder, buf: [u8]) -> u64 fails { CborError } {
+    let h: Head = read_head(mut d, buf)?
+    if h.major != MAJOR_UINT { fail .InvalidType }
+    h.arg
+}
+
+/// Decodes a CBOR negative integer as `n` where the mathematical value is `-1 - n`.
+pub fn read_neg_arg(mut d: Decoder, buf: [u8]) -> u64 fails { CborError } {
+    let h: Head = read_head(mut d, buf)?
+    if h.major != MAJOR_NEG { fail .InvalidType }
+    h.arg
+}
+
+pub fn read_i64(mut d: Decoder, buf: [u8]) -> i64 fails { CborError } {
+    let h: Head = read_head(mut d, buf)?
+    if h.major == MAJOR_UINT {
+        if h.arg > 0x7FFF_FFFF_FFFF_FFFF { fail .Overflow }
+        h.arg.to_i64()
+    } else if h.major == MAJOR_NEG {
+        if h.arg > 0x7FFF_FFFF_FFFF_FFFF { fail .Overflow }
+        let pos: i64 = h.arg.to_i64()
+        (-1) - pos
+    } else {
+        fail .InvalidType
+    }
+}
+
+pub fn read_bstr_span(mut d: Decoder, buf: [u8]) -> Span fails { CborError } {
+    let h: Head = read_head(mut d, buf)?
+    if h.major != MAJOR_BSTR { fail .InvalidType }
+    ensure_bytes(buf, d.pos, h.arg)?
+    let s: Span = Span { offset: d.pos, len: h.arg }
+    d.pos += h.arg
+    s
+}
+
+pub fn read_tstr_span(mut d: Decoder, buf: [u8]) -> Span fails { CborError } {
+    let h: Head = read_head(mut d, buf)?
+    if h.major != MAJOR_TSTR { fail .InvalidType }
+    ensure_bytes(buf, d.pos, h.arg)?
+    validate_utf8(buf, d.pos, h.arg)?
+    let s: Span = Span { offset: d.pos, len: h.arg }
+    d.pos += h.arg
+    s
+}
+
+pub fn read_bool(mut d: Decoder, buf: [u8]) -> bool fails { CborError } {
+    charge_item(mut d)?
+    ensure_bytes(buf, d.pos, 1)?
+    let b: u8 = buf[d.pos]
+    d.pos += 1
+    if b == 0xF4 {
+        false
+    } else if b == 0xF5 {
+        true
+    } else {
+        fail .InvalidType
+    }
+}
+
+pub fn read_null(mut d: Decoder, buf: [u8]) fails { CborError } {
+    charge_item(mut d)?
+    ensure_bytes(buf, d.pos, 1)?
+    let b: u8 = buf[d.pos]
+    d.pos += 1
+    if b != 0xF6 { fail .InvalidType }
+}
+
+pub fn read_array_len(mut d: Decoder, buf: [u8]) -> u64 fails { CborError } {
+    let h: Head = read_head(mut d, buf)?
+    if h.major != MAJOR_ARRAY { fail .InvalidType }
+    let rem: u64 = Decoder.remaining(d, buf)
+    if h.arg > rem { fail .Truncated }
+    let budget: u64 = MAX_ITEMS - d.items
+    if h.arg > budget { fail .ItemLimit }
+    h.arg
+}
+
+pub fn read_map_len(mut d: Decoder, buf: [u8]) -> u64 fails { CborError } {
+    let h: Head = read_head(mut d, buf)?
+    if h.major != MAJOR_MAP { fail .InvalidType }
+    let rem: u64 = Decoder.remaining(d, buf)
+    let pairs_cap: u64 = rem / 2
+    if h.arg > pairs_cap { fail .Truncated }
+    let budget: u64 = (MAX_ITEMS - d.items) / 2
+    if h.arg > budget { fail .ItemLimit }
+    h.arg
+}
+
+/// Checks whether `curr` comes strictly after `prev` under CTAP2 canonical
+/// map key order: shorter byte-encoding first, then unsigned lexicographical.
+pub fn check_key_order(buf: [u8], prev: Span, curr: Span) fails { CborError } {
+    if curr.len < prev.len { fail .KeyOrder }
+    if curr.len > prev.len { return }
+    for i in 0..prev.len {
+        let pb: u8 = buf[prev.offset + i]
+        let cb: u8 = buf[curr.offset + i]
+        if cb < pb { fail .KeyOrder }
+        if cb > pb { return }
+    }
+    fail .DuplicateKey
+}
+
+pub fn span_eq_bytes(buf: [u8], s: Span, lit: [u8]) -> bool {
+    if s.len != lit.len() { return false }
+    if s.offset > buf.len() { return false }
+    if s.len > buf.len() - s.offset { return false }
+    for i in 0..s.len {
+        if buf[s.offset + i] != lit[i] { return false }
+    }
+    true
+}
+
+pub fn span_eq(buf: [u8], a: Span, b: Span) -> bool {
+    if a.len != b.len { return false }
+    if a.offset > buf.len() || b.offset > buf.len() { return false }
+    if a.len > buf.len() - a.offset || b.len > buf.len() - b.offset { return false }
+    for i in 0..a.len {
+        if buf[a.offset + i] != buf[b.offset + i] { return false }
+    }
+    true
+}
+
+/// Validates and advances past one complete canonical CBOR item.
+/// Recursion depth is strictly bounded by `MAX_DEPTH` (8).
+pub fn skip_item(mut d: Decoder, buf: [u8]) fails { CborError } {
+    let h: Head = read_head(mut d, buf)?
+    if h.major == MAJOR_UINT || h.major == MAJOR_NEG {
+        ()
+    } else if h.major == MAJOR_BSTR {
+        ensure_bytes(buf, d.pos, h.arg)?
+        d.pos += h.arg
+    } else if h.major == MAJOR_TSTR {
+        ensure_bytes(buf, d.pos, h.arg)?
+        validate_utf8(buf, d.pos, h.arg)?
+        d.pos += h.arg
+    } else if h.major == MAJOR_ARRAY {
+        if d.depth >= MAX_DEPTH { fail .DepthExceeded }
+        let rem: u64 = Decoder.remaining(d, buf)
+        if h.arg > rem { fail .Truncated }
+        let budget: u64 = MAX_ITEMS - d.items
+        if h.arg > budget { fail .ItemLimit }
+        d.depth += 1
+        for _ in 0..h.arg {
+            skip_item(mut d, buf)?
+        }
+        d.depth -= 1
+    } else if h.major == MAJOR_MAP {
+        if d.depth >= MAX_DEPTH { fail .DepthExceeded }
+        let rem: u64 = Decoder.remaining(d, buf)
+        if h.arg > rem / 2 { fail .Truncated }
+        let budget: u64 = (MAX_ITEMS - d.items) / 2
+        if h.arg > budget { fail .ItemLimit }
+        d.depth += 1
+        let has_prev: bool = false
+        let prev_key: Span = Span { offset: 0, len: 0 }
+        for _ in 0..h.arg {
+            let k_start: u64 = d.pos
+            skip_item(mut d, buf)?
+            let k_span: Span = Span { offset: k_start, len: d.pos - k_start }
+            if has_prev {
+                check_key_order(buf, prev_key, k_span)?
+            }
+            prev_key = k_span
+            has_prev = true
+            skip_item(mut d, buf)?
+        }
+        d.depth -= 1
+    } else if h.major == MAJOR_TAG {
+        fail .UnsupportedTag
+    } else {
+        // Simple values: only false (20), true (21), null (22)
+        if h.arg != 20 && h.arg != 21 && h.arg != 22 { fail .InvalidSimple }
+        // Must have been encoded as a single byte (0xF4, 0xF5, 0xF6)
+        if h.end - h.start != 1 { fail .NonCanonicalInt }
+    }
+}
+
+/// Validates that `buf` contains exactly one canonical CBOR item with no trailing bytes.
+pub fn validate_canonical_full(buf: [u8]) fails { CborError } {
+    let d: Decoder = Decoder.new()
+    skip_item(mut d, buf)?
+    if d.pos != buf.len() { fail .TrailingBytes }
+}
+
+/// Zero-heap canonical CBOR encoder writing into a caller-provided buffer.
+@derive(Copy, Eq, Show)
+pub struct Encoder {
+    pub pos: u64
+    pub cap: u64
+}
+
+pub fn Encoder.new(out: [u8]) -> Encoder {
+    Encoder { pos: 0, cap: out.len() }
+}
+
+pub fn Encoder.written(e: Encoder) -> u64 {
+    e.pos
+}
+
+pub fn Encoder.remaining(e: Encoder) -> u64 {
+    if e.pos >= e.cap { 0 } else { e.cap - e.pos }
+}
+
+priv fn enc_ensure(e: Encoder, n: u64) fails { CborError } {
+    if e.pos > e.cap { fail .BufferFull }
+    if n > e.cap - e.pos { fail .BufferFull }
+}
+
+pub fn write_head(mut e: Encoder, mut out: [u8], major: u8, arg: u64) fails { CborError } {
+    let mt: u8 = major << 5
+    if arg < 24 {
+        enc_ensure(e, 1)?
+        out[e.pos] = mt | arg.to_u8()
+        e.pos += 1
+    } else if arg <= 0xFF {
+        enc_ensure(e, 2)?
+        out[e.pos] = mt | 24
+        out[e.pos + 1] = arg.to_u8()
+        e.pos += 2
+    } else if arg <= 0xFFFF {
+        enc_ensure(e, 3)?
+        out[e.pos] = mt | 25
+        out[e.pos + 1] = ((arg >> 8) & 0xFF).to_u8()
+        out[e.pos + 2] = (arg & 0xFF).to_u8()
+        e.pos += 3
+    } else if arg <= 0xFFFF_FFFF {
+        enc_ensure(e, 5)?
+        out[e.pos] = mt | 26
+        out[e.pos + 1] = ((arg >> 24) & 0xFF).to_u8()
+        out[e.pos + 2] = ((arg >> 16) & 0xFF).to_u8()
+        out[e.pos + 3] = ((arg >> 8) & 0xFF).to_u8()
+        out[e.pos + 4] = (arg & 0xFF).to_u8()
+        e.pos += 5
+    } else {
+        enc_ensure(e, 9)?
+        out[e.pos] = mt | 27
+        out[e.pos + 1] = ((arg >> 56) & 0xFF).to_u8()
+        out[e.pos + 2] = ((arg >> 48) & 0xFF).to_u8()
+        out[e.pos + 3] = ((arg >> 40) & 0xFF).to_u8()
+        out[e.pos + 4] = ((arg >> 32) & 0xFF).to_u8()
+        out[e.pos + 5] = ((arg >> 24) & 0xFF).to_u8()
+        out[e.pos + 6] = ((arg >> 16) & 0xFF).to_u8()
+        out[e.pos + 7] = ((arg >> 8) & 0xFF).to_u8()
+        out[e.pos + 8] = (arg & 0xFF).to_u8()
+        e.pos += 9
+    }
+}
+
+pub fn write_uint(mut e: Encoder, mut out: [u8], v: u64) fails { CborError } {
+    write_head(mut e, mut out, MAJOR_UINT, v)?
+}
+
+/// Encodes negative integer `-1 - n`.
+pub fn write_neg_arg(mut e: Encoder, mut out: [u8], n: u64) fails { CborError } {
+    write_head(mut e, mut out, MAJOR_NEG, n)?
+}
+
+pub fn write_i64(mut e: Encoder, mut out: [u8], v: i64) fails { CborError } {
+    if v >= 0 {
+        write_uint(mut e, mut out, v.to_u64())?
+    } else {
+        let neg_arg: u64 = ((-1) - v).to_u64()
+        write_neg_arg(mut e, mut out, neg_arg)?
+    }
+}
+
+pub fn write_bstr(mut e: Encoder, mut out: [u8], data: [u8]) fails { CborError } {
+    write_head(mut e, mut out, MAJOR_BSTR, data.len())?
+    enc_ensure(e, data.len())?
+    for i in 0..data.len() {
+        out[e.pos + i] = data[i]
+    }
+    e.pos += data.len()
+}
+
+pub fn write_tstr(mut e: Encoder, mut out: [u8], text: [u8]) fails { CborError } {
+    write_head(mut e, mut out, MAJOR_TSTR, text.len())?
+    enc_ensure(e, text.len())?
+    for i in 0..text.len() {
+        out[e.pos + i] = text[i]
+    }
+    e.pos += text.len()
+}
+
+pub fn write_bool(mut e: Encoder, mut out: [u8], v: bool) fails { CborError } {
+    enc_ensure(e, 1)?
+    out[e.pos] = if v { 0xF5 } else { 0xF4 }
+    e.pos += 1
+}
+
+pub fn write_null(mut e: Encoder, mut out: [u8]) fails { CborError } {
+    enc_ensure(e, 1)?
+    out[e.pos] = 0xF6
+    e.pos += 1
+}
+
+pub fn write_array_header(mut e: Encoder, mut out: [u8], count: u64) fails { CborError } {
+    write_head(mut e, mut out, MAJOR_ARRAY, count)?
+}
+
+pub fn write_map_header(mut e: Encoder, mut out: [u8], count: u64) fails { CborError } {
+    write_head(mut e, mut out, MAJOR_MAP, count)?
+}

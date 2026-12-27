@@ -1,0 +1,35 @@
+namespace bloodkey_core
+
+pub extern service ProbeHal {
+    fn mix_cb(req: [u8], mut out: [u8]) -> u32 = "bk_hal_probe_mix"
+}
+
+@overflow(wrap)
+@export("blood_abi_probe")
+pub fn export_abi_probe(
+    req: [u8],
+    mut resp: [u8],
+    mut out_len: u32
+) -> u8 needs { ProbeHal } {
+    out_len = 0
+    if req.len() == 0 || resp.len() < req.len() {
+        return 0xFF
+    }
+    let wrote = ProbeHal.mix_cb(req, mut resp)
+    if wrote == 0 || wrote.to_u64() > resp.len() {
+        return 0x80
+    }
+    // Mutate bytes returned by C callback inside Blood to verify bidirectional memory visibility
+    for i in 0..wrote.to_u64() {
+        resp[i] = resp[i] ^ 0xA5
+    }
+    out_len = wrote
+    let tag = req[0]
+    if tag == 0x80 {
+        0x80
+    } else if tag == 0xFF {
+        0xFF
+    } else {
+        0x00
+    }
+}

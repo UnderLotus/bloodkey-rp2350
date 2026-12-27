@@ -1,0 +1,21 @@
+Package {
+    name: "bloodkey_ctap"
+    ffi: Ffi {
+        symbols: [
+            "blood_ctap2_begin",
+            "blood_ctap2_poll_raw",
+            "blood_ctap2_cancel",
+            "blood_ctap2_tx_size",
+            "hal_random_bytes",
+            "hal_sha256",
+            "hal_ecdsa_p256_keygen",
+            "hal_ecdsa_p256_sign",
+            "hal_load_state",
+            "hal_save_state",
+            "hal_reset_state",
+            "hal_poll_presence",
+            "hal_load_tx",
+            "hal_save_tx",
+        ]
+    }
+}

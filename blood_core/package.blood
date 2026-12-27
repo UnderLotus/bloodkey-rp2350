@@ -1,0 +1,12 @@
+Package {
+    name: "bloodkey_core"
+    ffi: Ffi {
+        symbols: [
+            "blood_smoke_step",
+            "blood_smoke_checksum",
+            "blood_led_rgb",
+            "blood_abi_probe",
+            "bk_hal_probe_mix"
+        ]
+    }
+}

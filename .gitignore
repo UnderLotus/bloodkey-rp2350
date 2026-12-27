@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+firmware/build/
+blood_core/build/
+.blood/
+*.uf2
+*.elf
+*.bin
+*.hex
+*.dis
+*.map
+*.o
+*.a
+*.ll
+*.bc
+
+# Local downloaded tools / SDKs
+.tools/
+third_party/pico-sdk/
+
+# macOS / editor
+.DS_Store
+.vscode/
+__pycache__/
+*.pyc

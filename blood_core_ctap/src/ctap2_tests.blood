@@ -1,0 +1,801 @@
+namespace bloodkey_ctap
+
+struct MockHalState {
+    pub storage: [u8; 788]
+    pub storage_len: u64
+    pub rng_counter: u64
+    pub keygen_calls: u64
+    pub sign_calls: u64
+    pub sha_calls: u64
+    pub save_calls: u64
+    pub load_calls: u64
+    pub fail_rng: bool
+    pub fail_save: bool
+    pub fail_load: bool
+    pub next_up: u8
+    pub last_digest: [u8; 32]
+    pub last_sha_input_len: u64
+    pub last_sha_input: [u8; 128]
+}
+
+priv fn MockHalState.new() -> MockHalState {
+    MockHalState {
+        storage: [0; 788],
+        storage_len: 0,
+        rng_counter: 1,
+        keygen_calls: 0,
+        sign_calls: 0,
+        sha_calls: 0,
+        save_calls: 0,
+        load_calls: 0,
+        fail_rng: false,
+        fail_save: false,
+        fail_load: false,
+        next_up: UP_PENDING,
+        last_digest: [0; 32],
+        last_sha_input_len: 0,
+        last_sha_input: [0; 128],
+    }
+}
+
+@overflow(wrap)
+priv fn mock_hash32(data: [u8], mut out32: [u8]) {
+    let s0: u32 = 0x6A09E667
+    let s1: u32 = 0xBB67AE85
+    let s2: u32 = 0x3C6EF372
+    let s3: u32 = 0xA54FF53A
+    let s4: u32 = 0x510E527F
+    let s5: u32 = 0x9B05688C
+    let s6: u32 = 0x1F83D9AB
+    let s7: u32 = 0x5BE0CD19
+    for i in 0..data.len() {
+        let b: u32 = data[i].to_u32() ^ i.to_u32()
+        s0 = (s0 * 1664525) + 1013904223 + b
+        s1 = (s1 ^ s0).rotate_left(5) + 0x9E3779B9
+        s2 = (s2 ^ s1).rotate_left(7) + b
+        s3 = (s3 ^ s2).rotate_left(11) + s0
+        s4 = (s4 ^ s3).rotate_left(13) + s1
+        s5 = (s5 ^ s4).rotate_left(17) + s2
+        s6 = (s6 ^ s5).rotate_left(19) + s3
+        s7 = (s7 ^ s6).rotate_left(23) + s4
+    }
+    let words: [u32; 8] = [s0, s1, s2, s3, s4, s5, s6, s7]
+    for w in 0..8 {
+        let v: u32 = words[w]
+        out32[w * 4] = ((v >> 24) & 0xFF).to_u8()
+        out32[w * 4 + 1] = ((v >> 16) & 0xFF).to_u8()
+        out32[w * 4 + 2] = ((v >> 8) & 0xFF).to_u8()
+        out32[w * 4 + 3] = (v & 0xFF).to_u8()
+    }
+}
+
+priv layer CtapHal.Mock(move st: Shared<Mutex<MockHalState>>): CtapHal {
+    fn random_bytes(mut out: [u8]) -> bool {
+        st.with_mutex { m =>
+            if m.fail_rng { return false }
+            let seed: u64 = m.rng_counter
+            m.rng_counter += 1
+            for i in 0..out.len() {
+                out[i] = ((seed * 37 + i * 13 + 7) & 0xFF).to_u8()
+            }
+            true
+        }
+    }
+    fn sha256(data: [u8], mut out32: [u8]) -> bool {
+        if out32.len() < 32 { return false }
+        mock_hash32(data, mut out32)
+        st.with_mutex { m =>
+            m.sha_calls += 1
+            let n: u64 = if data.len() < 128 { data.len() } else { 128 }
+            m.last_sha_input_len = data.len()
+            for i in 0..n {
+                m.last_sha_input[i] = data[i]
+            }
+        }
+        true
+    }
+    fn ecdsa_p256_keygen(mut priv32: [u8], mut pub_x32: [u8], mut pub_y32: [u8]) -> bool {
+        st.with_mutex { m =>
+            m.keygen_calls += 1
+            let k: u64 = m.keygen_calls
+            for i in 0..32 {
+                priv32[i] = ((0xA0 + k + i) & 0xFF).to_u8()
+                pub_x32[i] = ((0xB0 + k + i) & 0xFF).to_u8()
+                pub_y32[i] = ((0xC0 + k + i) & 0xFF).to_u8()
+            }
+            true
+        }
+    }
+    fn ecdsa_p256_sign(priv32: [u8], digest32: [u8], mut der_out: [u8]) -> u64 {
+        if der_out.len() < 70 { return 0 }
+        st.with_mutex { m =>
+            m.sign_calls += 1
+            for i in 0..32 {
+                m.last_digest[i] = digest32[i]
+            }
+        }
+        // Minimal valid canonical ASN.1 DER SEQUENCE { INTEGER(32B r), INTEGER(32B s) }
+        der_out[0] = 0x30
+        der_out[1] = 0x44
+        der_out[2] = 0x02
+        der_out[3] = 0x20
+        for i in 0..32 {
+            der_out[4 + i] = digest32[i] ^ priv32[i]
+        }
+        der_out[4] = der_out[4] & 0x7F
+        if der_out[4] == 0 { der_out[4] = 0x01 }
+        der_out[36] = 0x02
+        der_out[37] = 0x20
+        for i in 0..32 {
+            der_out[38 + i] = digest32[31 - i] ^ priv32[i]
+        }
+        der_out[38] = der_out[38] & 0x7F
+        if der_out[38] == 0 { der_out[38] = 0x01 }
+        70
+    }
+    fn load_state(mut out: [u8]) -> Option<u64> {
+        st.with_mutex { m =>
+            m.load_calls += 1
+            if m.fail_load { return .None }
+            let n: u64 = m.storage_len
+            if n > out.len() { return .None }
+            for i in 0..n {
+                out[i] = m.storage[i]
+            }
+            .Some(n)
+        }
+    }
+    fn save_state(data: [u8]) -> bool {
+        st.with_mutex { m =>
+            if m.fail_save { return false }
+            if data.len() > 788 { return false }
+            for i in 0..data.len() {
+                m.storage[i] = data[i]
+            }
+            m.storage_len = data.len()
+            m.save_calls += 1
+            true
+        }
+    }
+    fn reset_state(data: [u8]) -> bool {
+        st.with_mutex { m =>
+            if m.fail_save { return false }
+            if data.len() > 788 { return false }
+            for i in 0..data.len() {
+                m.storage[i] = data[i]
+            }
+            m.storage_len = data.len()
+            m.save_calls += 1
+            true
+        }
+    }
+    fn poll_presence(tx_id: u32) -> u8 {
+        let _ = tx_id
+        st.with_mutex { m =>
+            m.next_up
+        }
+    }
+}
+
+// Helper: build a canonical MakeCredential request into `out` and return total length (`cmd || cbor`).
+priv fn build_make_cred_req(
+    rp_id: [u8],
+    user_id: [u8],
+    cdh: [u8],
+    alg: i64,
+    has_exclude: bool,
+    excl_id: [u8],
+    has_opt: bool,
+    opt_key: [u8],
+    opt_val: bool,
+    mut out: [u8],
+) -> u64 {
+    out[0] = CMD_MAKE_CREDENTIAL
+    let cbor: [u8; 512] = [0; 512]
+    let e: Encoder = Encoder.new(cbor)
+    let count: u64 = 4
+    if has_exclude { count += 1 }
+    if has_opt { count += 1 }
+    let r = try {
+        write_map_header(mut e, mut cbor, count)?
+        // 1: clientDataHash
+        write_uint(mut e, mut cbor, 1)?
+        write_bstr(mut e, mut cbor, cdh)?
+        // 2: rp {"id": rp_id}
+        write_uint(mut e, mut cbor, 2)?
+        write_map_header(mut e, mut cbor, 1)?
+        write_tstr(mut e, mut cbor, b"id")?
+        write_tstr(mut e, mut cbor, rp_id)?
+        // 3: user {"id": user_id}
+        write_uint(mut e, mut cbor, 3)?
+        write_map_header(mut e, mut cbor, 1)?
+        write_tstr(mut e, mut cbor, b"id")?
+        write_bstr(mut e, mut cbor, user_id)?
+        // 4: pubKeyCredParams [{"alg": alg, "type": "public-key"}] ("alg" < "type")
+        write_uint(mut e, mut cbor, 4)?
+        write_array_header(mut e, mut cbor, 1)?
+        write_map_header(mut e, mut cbor, 2)?
+        write_tstr(mut e, mut cbor, b"alg")?
+        write_i64(mut e, mut cbor, alg)?
+        write_tstr(mut e, mut cbor, b"type")?
+        write_tstr(mut e, mut cbor, b"public-key")?
+        // 5: excludeList (optional)
+        if has_exclude {
+            write_uint(mut e, mut cbor, 5)?
+            write_array_header(mut e, mut cbor, 1)?
+            write_map_header(mut e, mut cbor, 2)?
+            write_tstr(mut e, mut cbor, b"id")?
+            write_bstr(mut e, mut cbor, excl_id)?
+            write_tstr(mut e, mut cbor, b"type")?
+            write_tstr(mut e, mut cbor, b"public-key")?
+        }
+        // 7: options (optional)
+        if has_opt {
+            write_uint(mut e, mut cbor, 7)?
+            write_map_header(mut e, mut cbor, 1)?
+            write_tstr(mut e, mut cbor, opt_key)?
+            write_bool(mut e, mut cbor, opt_val)?
+        }
+    }
+    assert r.is_ok()
+    for i in 0..e.written() {
+        out[1 + i] = cbor[i]
+    }
+    1 + e.written()
+}
+
+// Helper: build a canonical GetAssertion request into `out` and return total length (`cmd || cbor`).
+priv fn build_get_assert_req(
+    rp_id: [u8],
+    cdh: [u8],
+    has_allow: bool,
+    allow_id: [u8],
+    has_opt: bool,
+    opt_key: [u8],
+    opt_val: bool,
+    mut out: [u8],
+) -> u64 {
+    out[0] = CMD_GET_ASSERTION
+    let cbor: [u8; 512] = [0; 512]
+    let e: Encoder = Encoder.new(cbor)
+    let count: u64 = 2
+    if has_allow { count += 1 }
+    if has_opt { count += 1 }
+    let r = try {
+        write_map_header(mut e, mut cbor, count)?
+        // 1: rpId
+        write_uint(mut e, mut cbor, 1)?
+        write_tstr(mut e, mut cbor, rp_id)?
+        // 2: clientDataHash
+        write_uint(mut e, mut cbor, 2)?
+        write_bstr(mut e, mut cbor, cdh)?
+        // 3: allowList (optional)
+        if has_allow {
+            write_uint(mut e, mut cbor, 3)?
+            write_array_header(mut e, mut cbor, 1)?
+            write_map_header(mut e, mut cbor, 2)?
+            write_tstr(mut e, mut cbor, b"id")?
+            write_bstr(mut e, mut cbor, allow_id)?
+            write_tstr(mut e, mut cbor, b"type")?
+            write_tstr(mut e, mut cbor, b"public-key")?
+        }
+        // 5: options (optional)
+        if has_opt {
+            write_uint(mut e, mut cbor, 5)?
+            write_map_header(mut e, mut cbor, 1)?
+            write_tstr(mut e, mut cbor, opt_key)?
+            write_bool(mut e, mut cbor, opt_val)?
+        }
+    }
+    assert r.is_ok()
+    for i in 0..e.written() {
+        out[1 + i] = cbor[i]
+    }
+    1 + e.written()
+}
+
+priv fn assert_cbor_fails(buf: [u8], expected: CborError) {
+    let r = try validate_canonical_full(buf)
+    match r {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn check_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "crc32 IEEE standard vector" {
+    assert crc32_ieee(b"123456789") == 0xCBF43926
+    assert crc32_ieee(b"") == 0x00000000
+}
+
+test "canonical CBOR valid round-trip vectors" {
+    let buf: [u8; 256] = [0; 256]
+    let e: Encoder = Encoder.new(buf)
+    let r = try {
+        write_map_header(mut e, mut buf, 6)?
+        // keys in strict CTAP2 canonical order:
+        // 0 (0x00), 1 (0x01), 23 (0x17), -1 (0x20), -7 (0x26), 24 (0x18 0x18)
+        write_uint(mut e, mut buf, 0)?
+        write_uint(mut e, mut buf, 0xFFFF_FFFF_FFFF_FFFF)?
+        write_uint(mut e, mut buf, 1)?
+        write_uint(mut e, mut buf, 23)?
+        write_uint(mut e, mut buf, 23)?
+        write_uint(mut e, mut buf, 24)?
+        write_i64(mut e, mut buf, -1)?
+        write_i64(mut e, mut buf, -7)?
+        write_i64(mut e, mut buf, -7)?
+        write_array_header(mut e, mut buf, 4)?
+        write_bool(mut e, mut buf, false)?
+        write_bool(mut e, mut buf, true)?
+        write_null(mut e, mut buf)?
+        // valid UTF-8: ASCII + 2-byte + 3-byte + 4-byte
+        write_tstr(mut e, mut buf, [0x61, 0xC3, 0xA9, 0xE4, 0xB8, 0xAD, 0xF0, 0x9F, 0x94, 0x91])?
+        write_uint(mut e, mut buf, 24)?
+        write_uint(mut e, mut buf, 65536)?
+    }
+    assert r.is_ok()
+    let slice: [u8] = buf[0..e.written()]
+    assert (try validate_canonical_full(slice)).is_ok()
+
+    // Exact decode check
+    let d: Decoder = Decoder.new()
+    assert (try read_map_len(mut d, slice)).ok() == .Some(6)
+    assert (try read_uint(mut d, slice)).ok() == .Some(0)
+    assert (try read_uint(mut d, slice)).ok() == .Some(0xFFFF_FFFF_FFFF_FFFF)
+    assert (try read_uint(mut d, slice)).ok() == .Some(1)
+    assert (try read_uint(mut d, slice)).ok() == .Some(23)
+    assert (try read_uint(mut d, slice)).ok() == .Some(23)
+    assert (try read_uint(mut d, slice)).ok() == .Some(24)
+    assert (try read_i64(mut d, slice)).ok() == .Some(-1)
+    assert (try read_i64(mut d, slice)).ok() == .Some(-7)
+    assert (try read_i64(mut d, slice)).ok() == .Some(-7)
+    assert (try read_array_len(mut d, slice)).ok() == .Some(4)
+    assert (try read_bool(mut d, slice)).ok() == .Some(false)
+    assert (try read_bool(mut d, slice)).ok() == .Some(true)
+    assert (try read_null(mut d, slice)).is_ok()
+    let ts = (try read_tstr_span(mut d, slice)).ok()
+    let .Some(ts_s) = ts else { assert false; return }
+    assert ts_s.len == 10
+    assert (try read_uint(mut d, slice)).ok() == .Some(24)
+    assert (try read_uint(mut d, slice)).ok() == .Some(65536)
+    assert d.pos == slice.len()
+
+    // Exact minimal encoding width checks for i64 boundaries
+    let b2: [u8; 32] = [0; 32]
+    let e2: Encoder = Encoder.new(b2)
+    assert (try write_i64(mut e2, mut b2, -24)).is_ok()
+    assert e2.written() == 1 && b2[0] == 0x37
+    let e3: Encoder = Encoder.new(b2)
+    assert (try write_i64(mut e3, mut b2, -25)).is_ok()
+    assert e3.written() == 2 && b2[0] == 0x38 && b2[1] == 24
+    let e4: Encoder = Encoder.new(b2)
+    assert (try write_i64(mut e4, mut b2, -9223372036854775808)).is_ok()
+    assert e4.written() == 9 && b2[0] == 0x3B
+}
+
+test "canonical CBOR rejects malformed inputs" {
+    // Indefinite lengths
+    assert_cbor_fails([0x9F, 0xFF], .IndefiniteLength)
+    assert_cbor_fails([0xBF, 0xFF], .IndefiniteLength)
+    assert_cbor_fails([0x5F, 0xFF], .IndefiniteLength)
+    assert_cbor_fails([0x7F, 0xFF], .IndefiniteLength)
+
+    // Non-minimal integer encodings
+    assert_cbor_fails([0x18, 0x17], .NonCanonicalInt)
+    assert_cbor_fails([0x19, 0x00, 0xFF], .NonCanonicalInt)
+    assert_cbor_fails([0x1A, 0x00, 0x00, 0xFF, 0xFF], .NonCanonicalInt)
+    assert_cbor_fails([0x1B, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF], .NonCanonicalInt)
+    assert_cbor_fails([0x38, 0x06], .NonCanonicalInt)
+
+    // Reserved additional info
+    assert_cbor_fails([0x1C], .InvalidAdditionalInfo)
+    assert_cbor_fails([0x1D], .InvalidAdditionalInfo)
+    assert_cbor_fails([0x1E], .InvalidAdditionalInfo)
+
+    // Out-of-order map keys
+    assert_cbor_fails([0xA2, 0x02, 0x01, 0x01, 0x02], .KeyOrder)
+    assert_cbor_fails([0xA2, 0x62, 0x61, 0x61, 0x01, 0x61, 0x62, 0x02], .KeyOrder)
+    assert_cbor_fails([0xA2, 0x20, 0x01, 0x01, 0x02], .KeyOrder)
+
+    // Duplicate map keys
+    assert_cbor_fails([0xA2, 0x01, 0x01, 0x01, 0x02], .DuplicateKey)
+    assert_cbor_fails([0xA2, 0x61, 0x61, 0x01, 0x61, 0x61, 0x02], .DuplicateKey)
+
+    // Trailing bytes
+    assert_cbor_fails([0x01, 0x00], .TrailingBytes)
+
+    // Truncated / overflow-length
+    assert_cbor_fails([0x18], .Truncated)
+    assert_cbor_fails([0x44, 0x01, 0x02], .Truncated)
+    assert_cbor_fails([0x9B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], .Truncated)
+
+    // Invalid UTF-8 (overlong, surrogate, lone continuation, out of range)
+    assert_cbor_fails([0x62, 0xC0, 0xAF], .InvalidUtf8)
+    assert_cbor_fails([0x63, 0xED, 0xA0, 0x80], .InvalidUtf8)
+    assert_cbor_fails([0x61, 0x80], .InvalidUtf8)
+    assert_cbor_fails([0x64, 0xF4, 0x90, 0x80, 0x80], .InvalidUtf8)
+
+    // Tags and unsupported simple/float values
+    assert_cbor_fails([0xC0, 0x60], .UnsupportedTag)
+    assert_cbor_fails([0xF7], .InvalidSimple)
+    assert_cbor_fails([0xF9, 0x3C, 0x00], .InvalidSimple)
+    assert_cbor_fails([0xF9, 0x00, 0x00], .NonCanonicalInt)
+
+    // Depth limit: 8 nested arrays ok, 9 rejected
+    let d8: [u8; 9] = [0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x00]
+    assert (try validate_canonical_full(d8)).is_ok()
+    let d9: [u8; 10] = [0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x00]
+    assert_cbor_fails(d9, .DepthExceeded)
+
+    // Encoder buffer full
+    let tiny: [u8; 2] = [0; 2]
+    let e: Encoder = Encoder.new(tiny)
+    let wr = try write_bstr(mut e, mut tiny, b"abc")
+    assert wr is .Err(.BufferFull)
+}
+
+test "GetInfo returns exact FIDO_2_0 canonical CBOR" {
+    let ms = Shared.new_mutex(MockHalState.new())
+    defer Shared.release_mutex(move ms)
+    let h = ms.share()
+    provide { CtapHal.Mock(move h) } {
+        let tx: TxContext = TxContext.new()
+        let resp: [u8; 256] = [0; 256]
+
+        // Trailing payload on GetInfo rejected
+        assert ctap2_begin(mut tx, [CMD_GET_INFO, 0xA0]) == CTAP2_ERR_INVALID_LENGTH
+
+        assert ctap2_begin(mut tx, [CMD_GET_INFO]) == STEP_PENDING_PROCESSING
+        let (rc, n) = ctap2_poll(mut tx, UP_PENDING, mut resp)
+        assert rc == CTAP2_OK
+        let cbor: [u8] = resp[0..n]
+        assert (try validate_canonical_full(cbor)).is_ok()
+
+        let d: Decoder = Decoder.new()
+        assert (try read_map_len(mut d, cbor)).ok() == .Some(4)
+        // 1: ["FIDO_2_0"]
+        assert (try read_uint(mut d, cbor)).ok() == .Some(1)
+        assert (try read_array_len(mut d, cbor)).ok() == .Some(1)
+        let ver = (try read_tstr_span(mut d, cbor)).ok()
+        assert ver is .Some(vs) && span_eq_bytes(cbor, vs, b"FIDO_2_0")
+        // 3: AAGUID (16B)
+        assert (try read_uint(mut d, cbor)).ok() == .Some(3)
+        let ag = (try read_bstr_span(mut d, cbor)).ok()
+        let .Some(ags) = ag else { assert false; return }
+        assert ags.len == 16
+        assert check_bytes_eq(cbor[ags.offset..ags.offset + 16], [
+            0x42, 0x4C, 0x4F, 0x4F, 0x44, 0x4B, 0x45, 0x59,
+            0x52, 0x50, 0x32, 0x33, 0x35, 0x30, 0x00, 0x01,
+        ])
+        // 4: {"rk": false, "up": true} (no clientPin, no uv)
+        assert (try read_uint(mut d, cbor)).ok() == .Some(4)
+        assert (try read_map_len(mut d, cbor)).ok() == .Some(2)
+        let k1 = (try read_tstr_span(mut d, cbor)).ok()
+        assert k1 is .Some(k1s) && span_eq_bytes(cbor, k1s, b"rk")
+        assert (try read_bool(mut d, cbor)).ok() == .Some(false)
+        let k2 = (try read_tstr_span(mut d, cbor)).ok()
+        assert k2 is .Some(k2s) && span_eq_bytes(cbor, k2s, b"up")
+        assert (try read_bool(mut d, cbor)).ok() == .Some(true)
+        // 5: 1024
+        assert (try read_uint(mut d, cbor)).ok() == .Some(5)
+        assert (try read_uint(mut d, cbor)).ok() == .Some(1024)
+        assert d.pos == n
+    }
+}
+
+test "MakeCredential -> GetAssertion round-trip, excludeList, allowList, Reset" {
+    let ms = Shared.new_mutex(MockHalState.new())
+    defer Shared.release_mutex(move ms)
+    let h = ms.share()
+    provide { CtapHal.Mock(move h) } {
+        let tx: TxContext = TxContext.new()
+        let req: [u8; 512] = [0; 512]
+        let resp: [u8; 512] = [0; 512]
+        let cdh: [u8; 32] = [0x11; 32]
+        let user_id: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        let dummy_id: [u8; 32] = [0; 32]
+
+        // Option/param rejections on MakeCredential
+        let n_rk = build_make_cred_req(b"example.com", user_id, cdh, -7, false, dummy_id, true, b"rk", true, mut req)
+        assert ctap2_begin(mut tx, req[0..n_rk]) == CTAP2_ERR_UNSUPPORTED_OPTION
+        let n_uv = build_make_cred_req(b"example.com", user_id, cdh, -7, false, dummy_id, true, b"uv", true, mut req)
+        assert ctap2_begin(mut tx, req[0..n_uv]) == CTAP2_ERR_UNSUPPORTED_OPTION
+        let n_upf = build_make_cred_req(b"example.com", user_id, cdh, -7, false, dummy_id, true, b"up", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_upf]) == CTAP2_ERR_UNSUPPORTED_OPTION
+        let n_alg = build_make_cred_req(b"example.com", user_id, cdh, -257, false, dummy_id, false, b"", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_alg]) == CTAP2_ERR_UNSUPPORTED_ALGORITHM
+
+        // Full MakeCredential
+        let n_mc = build_make_cred_req(b"example.com", user_id, cdh, -7, false, dummy_id, false, b"", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_mc]) == STEP_PENDING_UP
+        let (p0, _) = ctap2_poll(mut tx, UP_PENDING, mut resp)
+        assert p0 == STEP_PENDING_UP
+        let (rc_mc, mc_len) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_mc == CTAP2_OK
+        let mc_cbor: [u8] = resp[0..mc_len]
+        assert (try validate_canonical_full(mc_cbor)).is_ok()
+
+        // Decode MakeCredential response and extract credId
+        let dm: Decoder = Decoder.new()
+        assert (try read_map_len(mut dm, mc_cbor)).ok() == .Some(3)
+        assert (try read_uint(mut dm, mc_cbor)).ok() == .Some(1)
+        let fmt_s = (try read_tstr_span(mut dm, mc_cbor)).ok()
+        assert fmt_s is .Some(fs) && span_eq_bytes(mc_cbor, fs, b"none")
+        assert (try read_uint(mut dm, mc_cbor)).ok() == .Some(2)
+        let ad_opt = (try read_bstr_span(mut dm, mc_cbor)).ok()
+        let .Some(ads) = ad_opt else { assert false; return }
+        assert ads.len == ATTESTED_AUTH_DATA_LEN
+        let ad: [u8] = mc_cbor[ads.offset..ads.offset + ads.len]
+        assert ad[32] == 0x41
+        assert ad[33] == 0 && ad[34] == 0 && ad[35] == 0 && ad[36] == 0
+        assert ad[53] == 0x00 && ad[54] == 0x20
+        let cred_id: [u8; 32] = [0; 32]
+        for i in 0..32 {
+            cred_id[i] = ad[55 + i]
+        }
+        // Validate embedded COSE_Key (EC2 P-256 ES256)
+        let cose_slice: [u8] = ad[87..ad.len()]
+        assert (try validate_canonical_full(cose_slice)).is_ok()
+        let dc: Decoder = Decoder.new()
+        assert (try read_map_len(mut dc, cose_slice)).ok() == .Some(5)
+        assert (try read_uint(mut dc, cose_slice)).ok() == .Some(1)
+        assert (try read_uint(mut dc, cose_slice)).ok() == .Some(2)
+        assert (try read_uint(mut dc, cose_slice)).ok() == .Some(3)
+        assert (try read_i64(mut dc, cose_slice)).ok() == .Some(-7)
+        assert (try read_i64(mut dc, cose_slice)).ok() == .Some(-1)
+        assert (try read_uint(mut dc, cose_slice)).ok() == .Some(1)
+        assert (try read_i64(mut dc, cose_slice)).ok() == .Some(-2)
+        let x_sp = (try read_bstr_span(mut dc, cose_slice)).ok()
+        assert x_sp is .Some(xs) && xs.len == 32
+        assert (try read_i64(mut dc, cose_slice)).ok() == .Some(-3)
+        let y_sp = (try read_bstr_span(mut dc, cose_slice)).ok()
+        assert y_sp is .Some(ys) && ys.len == 32
+        assert dc.pos == cose_slice.len()
+        // 3: {}
+        assert (try read_uint(mut dm, mc_cbor)).ok() == .Some(3)
+        assert (try read_map_len(mut dm, mc_cbor)).ok() == .Some(0)
+
+        // excludeList rejection (0x19) must not call keygen again
+        let kg_before: u64 = ms.with_mutex { m => m.keygen_calls }
+        let n_excl = build_make_cred_req(b"example.com", user_id, cdh, -7, true, cred_id, false, b"", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_excl]) == STEP_PENDING_UP
+        let (rc_excl, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_excl == CTAP2_ERR_CREDENTIAL_EXCLUDED
+        assert ms.with_mutex { m => m.keygen_calls } == kg_before
+
+        // GetAssertion missing allowList -> 0x2E
+        let n_no_allow = build_get_assert_req(b"example.com", cdh, false, cred_id, false, b"", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_no_allow]) == CTAP2_ERR_NO_CREDENTIALS
+
+        // GetAssertion wrong RP -> 0x2E
+        let n_wrong_rp = build_get_assert_req(b"evil.example", cdh, true, cred_id, false, b"", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_wrong_rp]) == CTAP2_ERR_NO_CREDENTIALS
+
+        // GetAssertion uv: true -> 0x2B
+        let n_ga_uv = build_get_assert_req(b"example.com", cdh, true, cred_id, true, b"uv", true, mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga_uv]) == CTAP2_ERR_UNSUPPORTED_OPTION
+
+        // Full GetAssertion (up=true default)
+        let n_ga = build_get_assert_req(b"example.com", cdh, true, cred_id, false, b"", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
+        let (rc_ga, ga_len) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_ga == CTAP2_OK
+        let ga_cbor: [u8] = resp[0..ga_len]
+        assert (try validate_canonical_full(ga_cbor)).is_ok()
+        let da: Decoder = Decoder.new()
+        assert (try read_map_len(mut da, ga_cbor)).ok() == .Some(3)
+        assert (try read_uint(mut da, ga_cbor)).ok() == .Some(1)
+        assert (try read_map_len(mut da, ga_cbor)).ok() == .Some(2)
+        let id_k = (try read_tstr_span(mut da, ga_cbor)).ok()
+        assert id_k is .Some(iks) && span_eq_bytes(ga_cbor, iks, b"id")
+        let id_v = (try read_bstr_span(mut da, ga_cbor)).ok()
+        assert id_v is .Some(ivs) && check_bytes_eq(ga_cbor[ivs.offset..ivs.offset + ivs.len], cred_id)
+        let ty_k = (try read_tstr_span(mut da, ga_cbor)).ok()
+        assert ty_k is .Some(tks) && span_eq_bytes(ga_cbor, tks, b"type")
+        let ty_v = (try read_tstr_span(mut da, ga_cbor)).ok()
+        assert ty_v is .Some(tvs) && span_eq_bytes(ga_cbor, tvs, b"public-key")
+        assert (try read_uint(mut da, ga_cbor)).ok() == .Some(2)
+        let aad_opt = (try read_bstr_span(mut da, ga_cbor)).ok()
+        let .Some(aads) = aad_opt else { assert false; return }
+        assert aads.len == 37
+        assert ga_cbor[aads.offset + 32] == 0x01
+        assert ga_cbor[aads.offset + 36] == 1
+        assert (try read_uint(mut da, ga_cbor)).ok() == .Some(3)
+        let sig_opt = (try read_bstr_span(mut da, ga_cbor)).ok()
+        let .Some(sigs) = sig_opt else { assert false; return }
+        assert sigs.len == 70 && ga_cbor[sigs.offset] == 0x30
+        assert ms.with_mutex { m => m.sign_calls } == 1
+        assert ms.with_mutex { m => m.last_sha_input_len } == 69
+
+        // Silent GetAssertion (up: false) emits flags=0x00 without touch
+        let n_silent = build_get_assert_req(b"example.com", cdh, true, cred_id, true, b"up", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_silent]) == STEP_PENDING_PROCESSING
+        let (rc_sil, sil_len) = ctap2_poll(mut tx, UP_PENDING, mut resp)
+        assert rc_sil == CTAP2_OK
+        let sil_cbor: [u8] = resp[0..sil_len]
+        assert (try validate_canonical_full(sil_cbor)).is_ok()
+        let ds: Decoder = Decoder.new()
+        assert (try read_map_len(mut ds, sil_cbor)).ok() == .Some(3)
+        assert (try skip_item(mut ds, sil_cbor)).is_ok()
+        assert (try skip_item(mut ds, sil_cbor)).is_ok()
+        assert (try read_uint(mut ds, sil_cbor)).ok() == .Some(2)
+        let sad = (try read_bstr_span(mut ds, sil_cbor)).ok()
+        let .Some(sads) = sad else { assert false; return }
+        assert sil_cbor[sads.offset + 32] == 0x00 && sil_cbor[sads.offset + 36] == 2
+
+        // Reset requires UP and invalidates previous credId
+        assert ctap2_begin(mut tx, [CMD_RESET]) == STEP_PENDING_UP
+        let (rc_rst, rst_len) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_rst == CTAP2_OK && rst_len == 0
+        // Both up:false and up:true now return NO_CREDENTIALS (0x2E)
+        assert ctap2_begin(mut tx, req[0..n_silent]) == CTAP2_ERR_NO_CREDENTIALS
+        let n_ga_after = build_get_assert_req(b"example.com", cdh, true, cred_id, false, b"", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_ga_after]) == CTAP2_ERR_NO_CREDENTIALS
+    }
+}
+
+test "cancel, timeout, and fail-closed storage never invoke sign" {
+    let ms = Shared.new_mutex(MockHalState.new())
+    defer Shared.release_mutex(move ms)
+    let h = ms.share()
+    provide { CtapHal.Mock(move h) } {
+        let tx: TxContext = TxContext.new()
+        let req: [u8; 512] = [0; 512]
+        let resp: [u8; 512] = [0; 512]
+        let cdh: [u8; 32] = [0x22; 32]
+        let user_id: [u8; 4] = [9, 8, 7, 6]
+        let dummy_id: [u8; 32] = [0; 32]
+
+        // Create one credential
+        let n_mc = build_make_cred_req(b"a.test", user_id, cdh, -7, false, dummy_id, false, b"", false, mut req)
+        assert ctap2_begin(mut tx, req[0..n_mc]) == STEP_PENDING_UP
+        let (rc_mc, mc_len) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_mc == CTAP2_OK && mc_len > 87
+        let dm: Decoder = Decoder.new()
+        assert (try read_map_len(mut dm, resp[0..mc_len])).ok() == .Some(3)
+        assert (try skip_item(mut dm, resp[0..mc_len])).is_ok()
+        assert (try skip_item(mut dm, resp[0..mc_len])).is_ok()
+        assert (try skip_item(mut dm, resp[0..mc_len])).is_ok()
+        let ad_sp = (try read_bstr_span(mut dm, resp[0..mc_len])).ok()
+        let .Some(ads) = ad_sp else { assert false; return }
+        let cred_id: [u8; 32] = [0; 32]
+        for i in 0..32 {
+            cred_id[i] = resp[ads.offset + 55 + i]
+        }
+
+        let n_ga = build_get_assert_req(b"a.test", cdh, true, cred_id, false, b"", false, mut req)
+
+        // Cancel before touch -> poll(UP_TOUCH) returns NO_OPERATIONS and never signs
+        assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
+        ctap2_cancel(mut tx)
+        let (rc_c, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_c == CTAP2_ERR_NO_OPERATIONS
+        assert ms.with_mutex { m => m.sign_calls } == 0
+
+        // Timeout -> 0x2F and never signs
+        assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
+        let (rc_t, _) = ctap2_poll(mut tx, UP_TIMEOUT, mut resp)
+        assert rc_t == CTAP2_ERR_USER_ACTION_TIMEOUT
+        assert ms.with_mutex { m => m.sign_calls } == 0
+
+        // UP cancel event -> 0x2D and never signs
+        assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
+        let (rc_u, _) = ctap2_poll(mut tx, UP_CANCEL, mut resp)
+        assert rc_u == CTAP2_ERR_KEEPALIVE_CANCEL
+        assert ms.with_mutex { m => m.sign_calls } == 0
+
+        // save_state failure during GetAssertion -> 0x7F and never signs
+        ms.with_mutex { m => m.fail_save = true }
+        assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
+        let (rc_fs, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_fs == CTAP2_ERR_OTHER
+        assert ms.with_mutex { m => m.sign_calls } == 0
+        ms.with_mutex { m => m.fail_save = false }
+
+        // Corrupted state CRC -> fails closed
+        ms.with_mutex { m => m.storage[20] ^= 0xFF }
+        assert ctap2_begin(mut tx, req[0..n_ga]) == CTAP2_ERR_OTHER
+        assert ms.with_mutex { m => m.sign_calls } == 0
+    }
+}
+
+test "key store capacity limit rejects MAX_CREDS + 1" {
+    let ms = Shared.new_mutex(MockHalState.new())
+    defer Shared.release_mutex(move ms)
+    let h = ms.share()
+    provide { CtapHal.Mock(move h) } {
+        let tx: TxContext = TxContext.new()
+        let req: [u8; 512] = [0; 512]
+        let resp: [u8; 512] = [0; 512]
+        let cdh: [u8; 32] = [0x33; 32]
+        let user_id: [u8; 2] = [1, 2]
+        let dummy_id: [u8; 32] = [0; 32]
+        let n_mc = build_make_cred_req(b"cap.test", user_id, cdh, -7, false, dummy_id, false, b"", false, mut req)
+
+        for _ in 0..MAX_CREDS {
+            assert ctap2_begin(mut tx, req[0..n_mc]) == STEP_PENDING_UP
+            let (rc, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+            assert rc == CTAP2_OK
+        }
+        assert ctap2_begin(mut tx, req[0..n_mc]) == STEP_PENDING_UP
+        let (rc_full, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+        assert rc_full == CTAP2_ERR_KEY_STORE_FULL
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_heap_cbor_and_get_info() -> bool needs { CtapHal } {
+    let tx: TxContext = TxContext.new()
+    let resp: [u8; 256] = [0; 256]
+    if ctap2_begin(mut tx, [CMD_GET_INFO]) != STEP_PENDING_PROCESSING { return false }
+    let (rc, n) = ctap2_poll(mut tx, UP_PENDING, mut resp)
+    if rc != CTAP2_OK || n == 0 { return false }
+    (try validate_canonical_full(resp[0..n])).is_ok()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_heap_make_and_assert(req_mc: [u8], cdh: [u8]) -> bool needs { CtapHal } {
+    let tx: TxContext = TxContext.new()
+    let resp: [u8; 512] = [0; 512]
+    if ctap2_begin(mut tx, req_mc) != STEP_PENDING_UP { return false }
+    let (rc_mc, mc_len) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+    if rc_mc != CTAP2_OK || mc_len < 160 { return false }
+    let dm: Decoder = Decoder.new()
+    if (try read_map_len(mut dm, resp[0..mc_len])).is_err() { return false }
+    if (try skip_item(mut dm, resp[0..mc_len])).is_err() { return false }
+    if (try skip_item(mut dm, resp[0..mc_len])).is_err() { return false }
+    if (try skip_item(mut dm, resp[0..mc_len])).is_err() { return false }
+    let ad_sp = (try read_bstr_span(mut dm, resp[0..mc_len])).ok()
+    let .Some(ads) = ad_sp else { return false }
+    let cred_id: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        cred_id[i] = resp[ads.offset + 55 + i]
+    }
+    let ga_req: [u8; 256] = [0; 256]
+    ga_req[0] = CMD_GET_ASSERTION
+    let cbor: [u8; 255] = [0; 255]
+    let e: Encoder = Encoder.new(cbor)
+    let enc_ok = try {
+        write_map_header(mut e, mut cbor, 3)?
+        write_uint(mut e, mut cbor, 1)?
+        write_tstr(mut e, mut cbor, b"zh.test")?
+        write_uint(mut e, mut cbor, 2)?
+        write_bstr(mut e, mut cbor, cdh)?
+        write_uint(mut e, mut cbor, 3)?
+        write_array_header(mut e, mut cbor, 1)?
+        write_map_header(mut e, mut cbor, 2)?
+        write_tstr(mut e, mut cbor, b"id")?
+        write_bstr(mut e, mut cbor, cred_id)?
+        write_tstr(mut e, mut cbor, b"type")?
+        write_tstr(mut e, mut cbor, b"public-key")?
+    }
+    if enc_ok.is_err() { return false }
+    for i in 0..e.written() {
+        ga_req[1 + i] = cbor[i]
+    }
+    if ctap2_begin(mut tx, ga_req[0..1 + e.written()]) != STEP_PENDING_UP { return false }
+    let (rc_ga, ga_len) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
+    if rc_ga != CTAP2_OK || ga_len == 0 { return false }
+    (try validate_canonical_full(resp[0..ga_len])).is_ok()
+}
+
+test "zero-heap budget holds for CBOR, GetInfo, MakeCredential, and GetAssertion" {
+    let ms = Shared.new_mutex(MockHalState.new())
+    defer Shared.release_mutex(move ms)
+    let h = ms.share()
+    provide { CtapHal.Mock(move h) } {
+        assert zero_heap_cbor_and_get_info()
+        let req_mc: [u8; 256] = [0; 256]
+        let cdh: [u8; 32] = [0x44; 32]
+        let dummy_id: [u8; 32] = [0; 32]
+        let n_mc = build_make_cred_req(b"zh.test", b"u1", cdh, -7, false, dummy_id, false, b"", false, mut req_mc)
+        assert zero_heap_make_and_assert(req_mc[0..n_mc], cdh)
+    }
+}
