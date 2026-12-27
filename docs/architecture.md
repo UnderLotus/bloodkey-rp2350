@@ -41,7 +41,7 @@ void    blood_ctap2_cancel(void);
 
 ## 3. Domain Data Shapes & Invariants (Phase 2–3 Vertical Slice)
 
-**Supported CTAP2 subset:** `FIDO_2_0`, `ES256`, non-discoverable stateful credentials, `fmt="none"`, no ClientPIN/UV advertised in Phase 2–3.
+**Supported CTAP2 subset:** `FIDO_2_0`, `ES256`, non-discoverable stateful credentials, `packed` self-attestation (`fmt="packed"`, `attStmt={"alg": -7, "sig": DER_sig}`), no ClientPIN/UV advertised in Phase 2–3.
 
 ### 3.1 Flash A/B Persistence Layout (External QSPI Flash Only — Never OTP)
 

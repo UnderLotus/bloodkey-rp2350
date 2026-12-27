@@ -864,30 +864,54 @@ priv fn execute_make_credential(
     finalize_state_crc(mut state)
 
     let saved: bool = CtapHal.save_state(state)
-    zero_bytes(mut priv_key)
     zero_bytes(mut state)
     if !saved {
+        zero_bytes(mut priv_key)
         return (CTAP2_ERR_OTHER, 0)
     }
 
     let auth_data: [u8; 164] = [0; 164]
     let ad_r = build_attested_auth_data(rp_id_hash, sign_counter, cred_id, pub_x, pub_y, mut auth_data)
     let .Ok(ad_len) = ad_r else {
+        zero_bytes(mut priv_key)
+        return (CTAP2_ERR_OTHER, 0)
+    }
+
+    // Packed self-attestation (WebAuthn §8.2 / CTAP 2.0 §6.1):
+    // sign SHA-256(authData || clientDataHash) with the newly minted credential key.
+    let to_sign: [u8; 196] = [0; 196]
+    copy_range(mut to_sign, 0, auth_data, 0, ad_len)
+    copy_range(mut to_sign, ad_len, payload, params.client_data_hash.offset, HASH_LEN)
+
+    let digest: [u8; 32] = [0; 32]
+    if !CtapHal.sha256(to_sign[0..ad_len + HASH_LEN], mut digest) {
+        zero_bytes(mut priv_key)
+        return (CTAP2_ERR_OTHER, 0)
+    }
+
+    let sig_buf: [u8; 80] = [0; 80]
+    let sig_len: u64 = CtapHal.ecdsa_p256_sign(priv_key, digest, mut sig_buf)
+    zero_bytes(mut priv_key)
+    if sig_len == 0 || sig_len > MAX_DER_SIG_LEN {
         return (CTAP2_ERR_OTHER, 0)
     }
 
     let e: Encoder = Encoder.new(resp)
     let enc_r = try {
         write_map_header(mut e, mut resp, 3)?
-        // 1: "none"
+        // 1: "packed"
         write_uint(mut e, mut resp, 1)?
-        write_tstr(mut e, mut resp, b"none")?
+        write_tstr(mut e, mut resp, b"packed")?
         // 2: authData
         write_uint(mut e, mut resp, 2)?
         write_bstr(mut e, mut resp, auth_data[0..ad_len])?
-        // 3: {}
+        // 3: {"alg": -7, "sig": DER_sig} (canonical: "alg" < "sig")
         write_uint(mut e, mut resp, 3)?
-        write_map_header(mut e, mut resp, 0)?
+        write_map_header(mut e, mut resp, 2)?
+        write_tstr(mut e, mut resp, b"alg")?
+        write_i64(mut e, mut resp, COSE_ALG_ES256)?
+        write_tstr(mut e, mut resp, b"sig")?
+        write_bstr(mut e, mut resp, sig_buf[0..sig_len])?
     }
     if enc_r is .Err(_) {
         return (CTAP2_ERR_OTHER, 0)

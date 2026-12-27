@@ -8,7 +8,7 @@ Run via:
 Verifies on physical RP2350-Zero (Hazard3 RV32IMAC) running real Blood CTAP2 core:
   1. CTAPHID_INIT + CTAPHID_PING
   2. authenticatorGetInfo (strict FIDO_2_0, AAGUID, options, maxMsgSize=1024)
-  3. authenticatorMakeCredential (ES256, fmt="none", independent authData + COSE P-256 decode)
+  3. authenticatorMakeCredential (ES256, packed self-attestation, independent authData + COSE P-256 + DER sig verify)
   4. excludeList rejection (CTAP2_ERR_CREDENTIAL_EXCLUDED = 0x19)
   5. Cold/forced hardware reboot via `picotool reboot -f` -> proves QSPI Flash A/B persistence!
   6. authenticatorGetAssertion after reboot + independent cryptography ECDSA P-256 DER signature verification!
@@ -150,8 +150,11 @@ def main() -> int:
     t = trigger_sim_touch_after(0.25)
     att = ctap.make_credential(cdh_make, rp, user, params)
     t.join()
-    assert att.fmt == "none"
-    assert att.att_stmt == {}
+    assert att.fmt == "packed", f"Expected packed self-attestation, got {att.fmt!r}"
+    assert att.att_stmt.get("alg") == -7, f"Expected alg=-7, got {att.att_stmt!r}"
+    assert "x5c" not in att.att_stmt
+    att_sig = att.att_stmt.get("sig")
+    assert isinstance(att_sig, (bytes, bytearray)) and len(att_sig) > 0
     auth_data = att.auth_data
     assert auth_data.rp_id_hash == hashlib.sha256(rp_id.encode()).digest()
     assert auth_data.flags == 0x41, f"Expected flags 0x41 (UP|AT), got 0x{auth_data.flags:02x}"
@@ -160,7 +163,8 @@ def main() -> int:
     cred_id = cred_data.credential_id
     assert len(cred_id) == 32
     pub_key = cose_ec2_to_public_key(cred_data.public_key)
-    print(f"[PASS] MakeCredential OK: cred_id={cred_id.hex()[:24]}... flags=0x{auth_data.flags:02x} counter={auth_data.counter}")
+    pub_key.verify(att_sig, bytes(auth_data) + cdh_make, ec.ECDSA(hashes.SHA256()))
+    print(f"[PASS] MakeCredential OK (packed self-attestation verified): cred_id={cred_id.hex()[:24]}... flags=0x{auth_data.flags:02x} counter={auth_data.counter}")
     print("  Flash status:", cdc_cmd(b"f", wait_s=0.4))
 
     print("=== [5] excludeList duplicate rejection (CTAP2_ERR_CREDENTIAL_EXCLUDED = 0x19) ===")

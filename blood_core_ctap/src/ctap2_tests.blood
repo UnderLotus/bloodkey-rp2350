@@ -527,7 +527,7 @@ test "MakeCredential -> GetAssertion round-trip, excludeList, allowList, Reset" 
         assert (try read_map_len(mut dm, mc_cbor)).ok() == .Some(3)
         assert (try read_uint(mut dm, mc_cbor)).ok() == .Some(1)
         let fmt_s = (try read_tstr_span(mut dm, mc_cbor)).ok()
-        assert fmt_s is .Some(fs) && span_eq_bytes(mc_cbor, fs, b"none")
+        assert fmt_s is .Some(fs) && span_eq_bytes(mc_cbor, fs, b"packed")
         assert (try read_uint(mut dm, mc_cbor)).ok() == .Some(2)
         let ad_opt = (try read_bstr_span(mut dm, mc_cbor)).ok()
         let .Some(ads) = ad_opt else { assert false; return }
@@ -558,9 +558,18 @@ test "MakeCredential -> GetAssertion round-trip, excludeList, allowList, Reset" 
         let y_sp = (try read_bstr_span(mut dc, cose_slice)).ok()
         assert y_sp is .Some(ys) && ys.len == 32
         assert dc.pos == cose_slice.len()
-        // 3: {}
+        // 3: {"alg": -7, "sig": DER_sig} (packed self-attestation)
         assert (try read_uint(mut dm, mc_cbor)).ok() == .Some(3)
-        assert (try read_map_len(mut dm, mc_cbor)).ok() == .Some(0)
+        assert (try read_map_len(mut dm, mc_cbor)).ok() == .Some(2)
+        let att_k1 = (try read_tstr_span(mut dm, mc_cbor)).ok()
+        assert att_k1 is .Some(k1) && span_eq_bytes(mc_cbor, k1, b"alg")
+        assert (try read_i64(mut dm, mc_cbor)).ok() == .Some(-7)
+        let att_k2 = (try read_tstr_span(mut dm, mc_cbor)).ok()
+        assert att_k2 is .Some(k2) && span_eq_bytes(mc_cbor, k2, b"sig")
+        let att_sig = (try read_bstr_span(mut dm, mc_cbor)).ok()
+        assert att_sig is .Some(asig) && asig.len == 70 && mc_cbor[asig.offset] == 0x30
+        assert ms.with_mutex { m => m.sign_calls } == 1
+        assert ms.with_mutex { m => m.last_sha_input_len } == 196
 
         // excludeList rejection (0x19) must not call keygen again
         let kg_before: u64 = ms.with_mutex { m => m.keygen_calls }
@@ -611,7 +620,7 @@ test "MakeCredential -> GetAssertion round-trip, excludeList, allowList, Reset" 
         let sig_opt = (try read_bstr_span(mut da, ga_cbor)).ok()
         let .Some(sigs) = sig_opt else { assert false; return }
         assert sigs.len == 70 && ga_cbor[sigs.offset] == 0x30
-        assert ms.with_mutex { m => m.sign_calls } == 1
+        assert ms.with_mutex { m => m.sign_calls } == 2
         assert ms.with_mutex { m => m.last_sha_input_len } == 69
 
         // Silent GetAssertion (up: false) emits flags=0x00 without touch
@@ -671,38 +680,40 @@ test "cancel, timeout, and fail-closed storage never invoke sign" {
         }
 
         let n_ga = build_get_assert_req(b"a.test", cdh, true, cred_id, false, b"", false, mut req)
+        let sign_base: u64 = ms.with_mutex { m => m.sign_calls }
+        assert sign_base == 1
 
         // Cancel before touch -> poll(UP_TOUCH) returns NO_OPERATIONS and never signs
         assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
         ctap2_cancel(mut tx)
         let (rc_c, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
         assert rc_c == CTAP2_ERR_NO_OPERATIONS
-        assert ms.with_mutex { m => m.sign_calls } == 0
+        assert ms.with_mutex { m => m.sign_calls } == sign_base
 
         // Timeout -> 0x2F and never signs
         assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
         let (rc_t, _) = ctap2_poll(mut tx, UP_TIMEOUT, mut resp)
         assert rc_t == CTAP2_ERR_USER_ACTION_TIMEOUT
-        assert ms.with_mutex { m => m.sign_calls } == 0
+        assert ms.with_mutex { m => m.sign_calls } == sign_base
 
         // UP cancel event -> 0x2D and never signs
         assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
         let (rc_u, _) = ctap2_poll(mut tx, UP_CANCEL, mut resp)
         assert rc_u == CTAP2_ERR_KEEPALIVE_CANCEL
-        assert ms.with_mutex { m => m.sign_calls } == 0
+        assert ms.with_mutex { m => m.sign_calls } == sign_base
 
         // save_state failure during GetAssertion -> 0x7F and never signs
         ms.with_mutex { m => m.fail_save = true }
         assert ctap2_begin(mut tx, req[0..n_ga]) == STEP_PENDING_UP
         let (rc_fs, _) = ctap2_poll(mut tx, UP_TOUCH, mut resp)
         assert rc_fs == CTAP2_ERR_OTHER
-        assert ms.with_mutex { m => m.sign_calls } == 0
+        assert ms.with_mutex { m => m.sign_calls } == sign_base
         ms.with_mutex { m => m.fail_save = false }
 
         // Corrupted state CRC -> fails closed
         ms.with_mutex { m => m.storage[20] ^= 0xFF }
         assert ctap2_begin(mut tx, req[0..n_ga]) == CTAP2_ERR_OTHER
-        assert ms.with_mutex { m => m.sign_calls } == 0
+        assert ms.with_mutex { m => m.sign_calls } == sign_base
     }
 }
 

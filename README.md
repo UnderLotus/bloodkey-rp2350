@@ -10,7 +10,7 @@ Experimental FIDO2 / CTAP2 (`FIDO_2_0`, `ES256`) USB security key firmware writt
 
 ## Scope & Limits
 
-- **Supported:** `FIDO_2_0`, `ES256` (P-256), non-discoverable stateful credentials (up to 8 stored in A/B QSPI Flash), `fmt="none"` attestation, `GetInfo`, `MakeCredential`, `GetAssertion`, `Reset` (within 10s of boot), `CTAPHID` (`INIT`, `PING`, `CBOR`, `CANCEL`, `KEEPALIVE`, `ERROR`).
+- **Supported:** `FIDO_2_0`, `ES256` (P-256), non-discoverable stateful credentials (up to 8 stored in A/B QSPI Flash), `packed` self-attestation (`fmt="packed"`, `attStmt={"alg": -7, "sig": ...}`), `GetInfo`, `MakeCredential`, `GetAssertion`, `Reset` (within 10s of boot), `CTAPHID` (`INIT`, `PING`, `CBOR`, `CANCEL`, `KEEPALIVE`, `ERROR`).
 - **Not implemented:** `ClientPIN`, `UV`, discoverable credentials (`rk`), `U2F`, power-cut tear testing.
 - **Crypto boundary:** `mbedTLS` (ECDSA P-256, SHA-256, hardware-seeded `CTR_DRBG`) runs in C; Blood owns CTAP2 canonical CBOR, transaction state machine, and compile-time `linear UserPresenceToken`.
 
@@ -35,11 +35,12 @@ Experimental FIDO2 / CTAP2 (`FIDO_2_0`, `ES256`) USB security key firmware writt
 
 | Item | Result |
 | :--- | :--- |
-| Blood CTAP2 archive (`libblood_ctap.a`) | `25,440 B` `.text`, `0 B` `.data`, `0 B` `.bss` |
-| Full firmware ELF (`bloodkey_fido.elf`) | `124 KB` `.text`, `14.8 KB` `.bss`, `0` OTP write/lock symbols |
+| Blood CTAP2 archive (`libblood_ctap.a`) | `25,888 B` `.text`, `0 B` `.data`, `0 B` `.bss` |
+| Full firmware ELF (`bloodkey_fido.elf`) | `125.8 KB` `.text`, `14.8 KB` `.bss`, `0` OTP write/lock symbols |
 | Host Blood unit tests (`blood test`) | `8/8` passed (`@budget(max_heap_allocs: 0)` verified) |
-| Hardware FIDO2 suite (`verify_fido_hw.py`) | `10/10` passed (includes `picotool reboot -f` + ES256 DER verify + Reset old-slot wipe) |
+| Hardware FIDO2 suite (`verify_fido_hw.py`) | `10/10` passed (`picotool reboot -f`, packed self-attestation & assertion ES256 DER verify, Reset old-slot wipe) |
 | Real browser test (`webauthn.io`) | Register + Authenticate passed with physical `BOOT` button press |
+| OpenSSH hardware key (`ecdsa-sk`) | `ssh-keygen -t ecdsa-sk` enroll + `-Y sign`/`verify` (`git` namespace) + `git commit -S` passed with physical `BOOT` press |
 
 ## Prerequisites (macOS Apple Silicon)
 
@@ -86,7 +87,19 @@ Under **Advanced Settings**, set:
 
 Click **Register** or **Authenticate**. When the LED blinks blue, tap the onboard `BOOT` button once.
 
-### 3. Automated lab suite (isolated `SIM_TOUCH=ON` build)
+### 3. OpenSSH `ecdsa-sk` & Git commit signing
+
+macOS ships OpenSSH without FIDO2 support; install Homebrew OpenSSH (`brew install openssh`, tested with `OpenSSH 10.6p2` + `libfido2 1.17.0_2`):
+
+```sh
+/opt/homebrew/bin/ssh-keygen -t ecdsa-sk -f ~/.ssh/id_ecdsa_sk_bloodkey -N ""
+git config gpg.format ssh
+git config gpg.ssh.program /opt/homebrew/bin/ssh-keygen
+git config user.signingkey ~/.ssh/id_ecdsa_sk_bloodkey.pub
+git commit -S -m "signed by Blood on RP2350"
+```
+
+### 4. Automated lab suite (isolated `SIM_TOUCH=ON` build)
 
 ```sh
 BLOODKEY_CDC_SIM_TOUCH=ON ./tools/build_fido.sh

@@ -10,7 +10,7 @@
 
 ## 範圍與限制
 
-- **已支援**：`FIDO_2_0`、`ES256`（P-256）、非 discoverable 有狀態憑證（A/B QSPI Flash 最多存 8 筆）、`fmt="none"` attestation、`GetInfo`、`MakeCredential`、`GetAssertion`、`Reset`（上電 10 秒內有效）、`CTAPHID`（`INIT`、`PING`、`CBOR`、`CANCEL`、`KEEPALIVE`、`ERROR`）。
+- **已支援**：`FIDO_2_0`、`ES256`（P-256）、非 discoverable 有狀態憑證（A/B QSPI Flash 最多存 8 筆）、`packed` self-attestation（`fmt="packed"`、`attStmt={"alg": -7, "sig": ...}`）、`GetInfo`、`MakeCredential`、`GetAssertion`、`Reset`（上電 10 秒內有效）、`CTAPHID`（`INIT`、`PING`、`CBOR`、`CANCEL`、`KEEPALIVE`、`ERROR`）。
 - **未實作**：`ClientPIN`、`UV`、discoverable 憑證（`rk`）、`U2F`、斷電撕裂實機測試。
 - **分工邊界**：密碼學原語由 C 端 `mbedTLS`（ECDSA P-256、SHA-256、硬體播種 `CTR_DRBG`）負責；Blood 負責 CTAP2 canonical CBOR 編解碼、交易狀態機與編譯期 `linear UserPresenceToken`。
 
@@ -35,11 +35,12 @@
 
 | 項目 | 結果 |
 | :--- | :--- |
-| Blood CTAP2 靜態函式庫（`libblood_ctap.a`） | `25,440 B` `.text`、`0 B` `.data`、`0 B` `.bss` |
-| 完整韌體 ELF（`bloodkey_fido.elf`） | `124 KB` `.text`、`14.8 KB` `.bss`、`0` 個 OTP 寫入/鎖定符號 |
+| Blood CTAP2 靜態函式庫（`libblood_ctap.a`） | `25,888 B` `.text`、`0 B` `.data`、`0 B` `.bss` |
+| 完整韌體 ELF（`bloodkey_fido.elf`） | `125.8 KB` `.text`、`14.8 KB` `.bss`、`0` 個 OTP 寫入/鎖定符號 |
 | 主機端 Blood 單元測試（`blood test`） | `8/8` 通過（含 `@budget(max_heap_allocs: 0)`） |
-| 實機 FIDO2 測試套件（`verify_fido_hw.py`） | `10/10` 通過（含 `picotool reboot -f`、ES256 DER 驗簽、Reset 抹除舊槽） |
+| 實機 FIDO2 測試套件（`verify_fido_hw.py`） | `10/10` 通過（含 `picotool reboot -f`、`packed` self-attestation 與 assertion ES256 DER 驗簽、Reset 抹除舊槽） |
 | 瀏覽器實測（`webauthn.io`） | 實體按壓 `BOOT` 鍵註冊與登入通過 |
+| OpenSSH 硬體金鑰（`ecdsa-sk`） | `ssh-keygen -t ecdsa-sk` 註冊、`-Y sign`/`verify`（`git` namespace）與 `git commit -S` 實體按壓 `BOOT` 通過 |
 
 ## 建置環境（macOS Apple Silicon）
 
@@ -86,7 +87,19 @@ uv run --with fido2 --with cryptography python3 tools/test_physical_touch.py
 
 點擊 **Register** 或 **Authenticate**，看到板子閃藍燈時輕按一下 `BOOT` 鍵即可。
 
-### 3. 全自動實驗室測試（隔離的 `SIM_TOUCH=ON` 映像）
+### 3. OpenSSH `ecdsa-sk` 與 Git Commit 簽章
+
+macOS 內建 OpenSSH 未編入 FIDO2 支援，需先安裝 Homebrew 版（`brew install openssh`，實測版本 `OpenSSH 10.6p2` + `libfido2 1.17.0_2`）：
+
+```sh
+/opt/homebrew/bin/ssh-keygen -t ecdsa-sk -f ~/.ssh/id_ecdsa_sk_bloodkey -N ""
+git config gpg.format ssh
+git config gpg.ssh.program /opt/homebrew/bin/ssh-keygen
+git config user.signingkey ~/.ssh/id_ecdsa_sk_bloodkey.pub
+git commit -S -m "signed by Blood on RP2350"
+```
+
+### 4. 全自動實驗室測試（隔離的 `SIM_TOUCH=ON` 映像）
 
 ```sh
 BLOODKEY_CDC_SIM_TOUCH=ON ./tools/build_fido.sh
